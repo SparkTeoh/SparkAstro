@@ -76,9 +76,21 @@ export interface CreditGrant {
 }
 
 export interface WalletState {
+  userId?: string
   email: string
   balance: number
   grants: CreditGrant[]
+}
+
+/** 为 Stripe Payment Link 追加登录用户的 client_reference_id 与预填邮箱，确保回调精准到账 */
+export const buildStripePaymentUrl = (baseUrl: string, userId: string, email?: string): string => {
+  const cleanBase = baseUrl.trim()
+  const uid = userId.trim()
+  if (!cleanBase || !uid) return cleanBase
+  const u = new URL(cleanBase)
+  u.searchParams.set('client_reference_id', uid)
+  if (email?.trim()) u.searchParams.set('prefilled_email', email.trim())
+  return u.toString()
 }
 
 export interface GeminiPart {

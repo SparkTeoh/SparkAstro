@@ -4,23 +4,27 @@ export interface AuthSession {
   accessToken: string
   refreshToken: string
   expiresAt: number
+  userId: string
   email: string
 }
 
 export interface ApiConfig {
   configured: boolean
+  aiConfigured: boolean
+  googleAuthEnabled: boolean
   supabaseUrl: string
   supabaseAnonKey: string
   allowTestTopup: boolean
   modelLabel: string
+  paymentLinks: Partial<Record<PackId, string>>
 }
 
 const AUTH_KEY = 'ziwei-carbon-auth'
 
-const decodeJwtEmail = (jwt: string): string => {
+const decodeJwtClaims = (jwt: string): { sub: string; email: string } => {
   try {
     const payload = jwt.split('.')[1]
-    if (!payload) return ''
+    if (!payload) return { sub: '', email: '' }
     const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
     const json = decodeURIComponent(
       atob(base64)
@@ -28,10 +32,10 @@ const decodeJwtEmail = (jwt: string): string => {
         .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
         .join(''),
     )
-    const obj = JSON.parse(json) as { email?: string }
-    return obj.email ?? ''
+    const obj = JSON.parse(json) as { sub?: string; email?: string }
+    return { sub: obj.sub ?? '', email: obj.email ?? '' }
   } catch {
-    return ''
+    return { sub: '', email: '' }
   }
 }
 
@@ -41,11 +45,13 @@ export const loadAuthSession = (): AuthSession | null => {
     if (!raw) return null
     const s = JSON.parse(raw) as Partial<AuthSession>
     if (!s.accessToken || !s.refreshToken) return null
+    const claims = decodeJwtClaims(s.accessToken)
     return {
       accessToken: s.accessToken,
       refreshToken: s.refreshToken,
       expiresAt: s.expiresAt ?? 0,
-      email: s.email ?? decodeJwtEmail(s.accessToken),
+      userId: s.userId ?? claims.sub,
+      email: s.email ?? claims.email,
     }
   } catch {
     return null
@@ -61,7 +67,7 @@ export const saveAuthSession = (s: AuthSession | null) => {
   }
 }
 
-/** 处理 Google OAuth 回跳 URL hash（#access_token=...）并清理地址栏 */
+/** 处理 Google OAuth / Email Magic Link 回跳 URL hash（#access_token=...）并清理地址栏 */
 export const parseOAuthHash = (): AuthSession | null => {
   try {
     const hash = window.location.hash
@@ -71,17 +77,34 @@ export const parseOAuthHash = (): AuthSession | null => {
     const refreshToken = params.get('refresh_token')
     const expiresIn = Number(params.get('expires_in') ?? '3600')
     if (!accessToken || !refreshToken) return null
+    const claims = decodeJwtClaims(accessToken)
     const session: AuthSession = {
       accessToken,
       refreshToken,
       expiresAt: Date.now() + expiresIn * 1000,
-      email: decodeJwtEmail(accessToken),
+      userId: claims.sub,
+      email: claims.email,
     }
     saveAuthSession(session)
     window.history.replaceState(null, '', window.location.pathname + window.location.search)
     return session
   } catch {
     return null
+  }
+}
+
+/** 识别 Stripe Checkout 付款成功回跳参数（?paid=1&session_id=...）并清理地址栏 */
+export const consumePaidReturnFlag = (): boolean => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('paid') !== '1') return false
+    params.delete('paid')
+    params.delete('session_id')
+    const nextSearch = params.toString()
+    window.history.replaceState(null, '', window.location.pathname + (nextSearch ? `?${nextSearch}` : '') + window.location.hash)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -94,18 +117,24 @@ export const fetchApiConfig = async (): Promise<ApiConfig> => {
     const data = (await res.json()) as Partial<ApiConfig>
     return {
       configured: Boolean(data.configured),
+      aiConfigured: Boolean(data.aiConfigured),
+      googleAuthEnabled: Boolean(data.googleAuthEnabled),
       supabaseUrl: data.supabaseUrl ?? '',
       supabaseAnonKey: data.supabaseAnonKey ?? '',
       allowTestTopup: Boolean(data.allowTestTopup),
       modelLabel: data.modelLabel ?? 'Gemini 4 Carbon',
+      paymentLinks: data.paymentLinks ?? {},
     }
   } catch {
     return {
       configured: false,
+      aiConfigured: false,
+      googleAuthEnabled: false,
       supabaseUrl: '',
       supabaseAnonKey: '',
       allowTestTopup: false,
       modelLabel: 'Gemini 4 Carbon',
+      paymentLinks: {},
     }
   }
 }
@@ -125,7 +154,8 @@ const sbErrorMessage = async (res: Response, fallback: string) => {
 }
 
 export const sendEmailOtp = async (supabaseUrl: string, anonKey: string, email: string): Promise<void> => {
-  const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/otp`, {
+  const redirect = window.location.origin + window.location.pathname
+  const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/otp?redirect_to=${encodeURIComponent(redirect)}`, {
     method: 'POST',
     headers: { apikey: anonKey, 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: email.trim(), create_user: true }),
@@ -149,14 +179,16 @@ export const verifyEmailOtp = async (
     access_token?: string
     refresh_token?: string
     expires_in?: number
-    user?: { email?: string }
+    user?: { id?: string; email?: string }
   }
   if (!data.access_token || !data.refresh_token) throw new Error('登录状态无效，请重试')
+  const claims = decodeJwtClaims(data.access_token)
   const session: AuthSession = {
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
     expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-    email: data.user?.email ?? decodeJwtEmail(data.access_token),
+    userId: data.user?.id ?? claims.sub,
+    email: data.user?.email ?? claims.email,
   }
   saveAuthSession(session)
   return session
@@ -182,17 +214,19 @@ export const getValidToken = async (supabaseUrl: string, anonKey: string): Promi
       access_token?: string
       refresh_token?: string
       expires_in?: number
-      user?: { email?: string }
+      user?: { id?: string; email?: string }
     }
     if (!data.access_token || !data.refresh_token) {
       saveAuthSession(null)
       return null
     }
+    const claims = decodeJwtClaims(data.access_token)
     const next: AuthSession = {
       accessToken: data.access_token,
       refreshToken: data.refresh_token,
       expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-      email: data.user?.email ?? cur.email,
+      userId: data.user?.id ?? claims.sub ?? cur.userId,
+      email: data.user?.email ?? claims.email ?? cur.email,
     }
     saveAuthSession(next)
     return next.accessToken

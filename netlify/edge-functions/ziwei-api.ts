@@ -7,6 +7,7 @@ declare const Deno: {
 const MAX_QUESTION_CHARS = 500
 const SLIDING_WINDOW_PAIRS = 6
 const MAX_HISTORY_SUMMARY_CHARS = 800
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const PACK_CREDITS: Record<string, number> = {
   pack_10: 10,
@@ -24,19 +25,40 @@ interface SupaUser {
   email?: string
 }
 
+interface RuntimeConfig {
+  supabaseUrl: string
+  supabaseAnonKey: string
+  supabaseServiceKey: string
+  serverSecret: string
+  geminiApiKey: string
+  geminiModel: string
+  allowTestTopup: boolean
+  enableGoogleAuth: boolean
+  stripeWebhookSecret: string
+  stripeLink10: string
+  stripeLink20: string
+  stripeLink50: string
+}
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
   })
 
-const env = () => ({
+const env = (): RuntimeConfig => ({
   supabaseUrl: (Deno.env.get('SUPABASE_URL') ?? '').replace(/\/$/, ''),
   supabaseAnonKey: Deno.env.get('SUPABASE_ANON_KEY') ?? '',
   supabaseServiceKey: Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
+  serverSecret: Deno.env.get('ZIWEI_SERVER_SECRET') ?? '',
   geminiApiKey: Deno.env.get('GEMINI_API_KEY') ?? '',
   geminiModel: Deno.env.get('GEMINI_MODEL') || 'gemini-4-carbon',
   allowTestTopup: Deno.env.get('ALLOW_TEST_TOPUP') === 'true',
+  enableGoogleAuth: Deno.env.get('ENABLE_GOOGLE_AUTH') === 'true',
+  stripeWebhookSecret: Deno.env.get('STRIPE_WEBHOOK_SECRET') ?? '',
+  stripeLink10: Deno.env.get('STRIPE_LINK_PACK_10') ?? '',
+  stripeLink20: Deno.env.get('STRIPE_LINK_PACK_20') ?? '',
+  stripeLink50: Deno.env.get('STRIPE_LINK_PACK_50') ?? '',
 })
 
 const verifySupabaseUser = async (req: Request, supabaseUrl: string, anonKey: string): Promise<SupaUser | null> => {
@@ -51,25 +73,66 @@ const verifySupabaseUser = async (req: Request, supabaseUrl: string, anonKey: st
 }
 
 const callRpc = async <T>(
-  supabaseUrl: string,
-  serviceKey: string,
+  cfg: RuntimeConfig,
   fn: string,
-  args: Record<string, unknown>,
+  args: Record<string, unknown> = {},
 ): Promise<T> => {
-  const res = await fetch(`${supabaseUrl}/rest/v1/rpc/${fn}`, {
+  const rpcKey = cfg.supabaseServiceKey || cfg.supabaseAnonKey
+  const headers: Record<string, string> = {
+    apikey: rpcKey,
+    'Content-Type': 'application/json',
+  }
+  if (rpcKey.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${rpcKey}`
+  }
+  const payload = fn === 'ziwei_ping' ? args : { ...args, p_server_secret: cfg.serverSecret || null }
+
+  const res = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/${fn}`, {
     method: 'POST',
-    headers: {
-      apikey: serviceKey,
-      Authorization: `Bearer ${serviceKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(args),
+    headers,
+    body: JSON.stringify(payload),
   })
   if (!res.ok) {
     const txt = await res.text().catch(() => '')
     throw new Error(`RPC ${fn} failed (${res.status}): ${txt.slice(0, 200)}`)
   }
   return (await res.json()) as T
+}
+
+const constantTimeEqual = (a: string, b: string): boolean => {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+const verifyStripeSignature = async (rawBody: string, sigHeader: string, secret: string): Promise<boolean> => {
+  if (!sigHeader || !secret) return false
+  let timestamp = ''
+  const v1Sigs: string[] = []
+  for (const part of sigHeader.split(',')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    const k = part.slice(0, eq).trim()
+    const v = part.slice(eq + 1).trim()
+    if (k === 't') timestamp = v
+    else if (k === 'v1') v1Sigs.push(v.toLowerCase())
+  }
+  const tsNum = Number(timestamp)
+  if (!timestamp || !Number.isFinite(tsNum) || v1Sigs.length === 0) return false
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (Math.abs(nowSec - tsNum) > 300) return false
+
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(`${timestamp}.${rawBody}`))
+  const expected = Array.from(new Uint8Array(mac))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+
+  return v1Sigs.some((sig) => constantTimeEqual(sig, expected))
 }
 
 const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
@@ -146,54 +209,140 @@ export default async (request: Request): Promise<Response> => {
   const url = new URL(request.url)
   const path = url.pathname
   const cfg = env()
-  const configured = Boolean(cfg.supabaseUrl && cfg.supabaseAnonKey && cfg.supabaseServiceKey && cfg.geminiApiKey)
+  const authConfigured = Boolean(cfg.supabaseUrl && cfg.supabaseAnonKey && (cfg.supabaseServiceKey || cfg.serverSecret))
+  const aiConfigured = Boolean(authConfigured && cfg.geminiApiKey)
 
   if (request.method === 'GET' && path === '/api/ziwei/config') {
     return json({
-      configured,
+      configured: authConfigured,
+      aiConfigured,
+      googleAuthEnabled: cfg.enableGoogleAuth,
       supabaseUrl: cfg.supabaseUrl,
       supabaseAnonKey: cfg.supabaseAnonKey,
       allowTestTopup: cfg.allowTestTopup,
       modelLabel: cfg.geminiModel,
+      paymentLinks: {
+        pack_10: cfg.stripeLink10,
+        pack_20: cfg.stripeLink20,
+        pack_50: cfg.stripeLink50,
+      },
     })
   }
 
-  if (!configured) {
-    return json({ error: '后端环境变量尚未完整配置（需设置 SUPABASE_* 与 GEMINI_API_KEY）' }, 503)
+  if (request.method === 'GET' && path === '/api/ziwei/keepalive') {
+    if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+      return json({ ok: false, error: 'Supabase not configured' }, 503)
+    }
+    try {
+      const ping = await callRpc<Record<string, unknown>>(cfg, 'ziwei_ping')
+      return json({ ok: true, ...ping })
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : 'ping_failed' }, 500)
+    }
+  }
+
+  if (request.method === 'POST' && path === '/api/ziwei/stripe-webhook') {
+    if (!authConfigured || !cfg.stripeWebhookSecret) {
+      return json({ error: 'Stripe Webhook 环境变量尚未配置' }, 503)
+    }
+    const rawBody = await request.text()
+    const sigHeader = request.headers.get('stripe-signature') ?? ''
+    const validSig = await verifyStripeSignature(rawBody, sigHeader, cfg.stripeWebhookSecret)
+    if (!validSig) {
+      return json({ error: 'Invalid Stripe-Signature' }, 400)
+    }
+
+    let event: {
+      type?: string
+      data?: {
+        object?: {
+          id?: string
+          payment_status?: string
+          client_reference_id?: string | null
+          customer_email?: string | null
+          customer_details?: { email?: string | null } | null
+          amount_total?: number | null
+          currency?: string | null
+          metadata?: Record<string, string> | null
+        }
+      }
+    }
+    try {
+      event = JSON.parse(rawBody)
+    } catch {
+      return json({ error: 'Malformed JSON body' }, 400)
+    }
+
+    if (event.type !== 'checkout.session.completed' && event.type !== 'checkout.session.async_payment_succeeded') {
+      return json({ received: true, ignored: true })
+    }
+
+    const session = event.data?.object
+    if (!session || session.metadata?.app !== 'sparkastro_ziwei') {
+      return json({ received: true, ignored: 'other_product' })
+    }
+    if (session.payment_status !== 'paid') {
+      return json({ received: true, pending: true })
+    }
+
+    const packId = session.metadata?.pack_id ?? ''
+    const credits = PACK_CREDITS[packId]
+    if (!credits || !session.id) {
+      return json({ error: 'Unknown Ziwei pack metadata' }, 400)
+    }
+
+    const refId = (session.client_reference_id ?? '').trim()
+    const validUid = UUID_RE.test(refId) ? refId : null
+    const customerEmail = session.customer_details?.email || session.customer_email || null
+
+    const result = await callRpc<{ ok: boolean; error?: string; duplicate?: boolean; credits_added?: number }>(
+      cfg,
+      'ziwei_grant_stripe_payment',
+      {
+        p_session_id: session.id,
+        p_pack_id: packId,
+        p_credits: credits,
+        p_user_id: validUid,
+        p_customer_email: customerEmail,
+        p_amount_total: session.amount_total ?? 0,
+        p_currency: session.currency ?? 'myr',
+      },
+    )
+
+    if (!result.ok) {
+      return json({ error: result.error || 'Fulfillment failed' }, 422)
+    }
+    return json({ received: true, result })
+  }
+
+  if (!authConfigured) {
+    return json({ error: '后端环境变量尚未完整配置（需设置 SUPABASE_* 与服务密钥）' }, 503)
   }
 
   const user = await verifySupabaseUser(request, cfg.supabaseUrl, cfg.supabaseAnonKey)
   if (!user) return json({ error: '请先登录或重新验证登录状态' }, 401)
 
   if (request.method === 'GET' && path === '/api/ziwei/wallet') {
-    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(
-      cfg.supabaseUrl,
-      cfg.supabaseServiceKey,
-      'ziwei_get_wallet',
-      { p_user_id: user.id },
-    )
-    return json({ email: user.email ?? '', ...wallet })
+    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {
+      p_user_id: user.id,
+    })
+    return json({ userId: user.id, email: user.email ?? '', ...wallet })
   }
 
   if (request.method === 'POST' && path === '/api/ziwei/redeem') {
     const body = (await request.json().catch(() => ({}))) as { code?: string }
-    const res = await callRpc<{ ok: boolean; message?: string; credits_added?: number }>(
-      cfg.supabaseUrl,
-      cfg.supabaseServiceKey,
-      'ziwei_redeem_code',
-      { p_user_id: user.id, p_code: body.code ?? '' },
-    )
+    const res = await callRpc<{ ok: boolean; message?: string; credits_added?: number }>(cfg, 'ziwei_redeem_code', {
+      p_user_id: user.id,
+      p_code: body.code ?? '',
+    })
     if (!res.ok) return json({ error: res.message || '兑换失败' }, 400)
-    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(
-      cfg.supabaseUrl,
-      cfg.supabaseServiceKey,
-      'ziwei_get_wallet',
-      { p_user_id: user.id },
-    )
+    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {
+      p_user_id: user.id,
+    })
     return json({
       message: res.message,
       creditsAdded: res.credits_added ?? 0,
-      wallet: { email: user.email ?? '', ...wallet },
+      wallet: { userId: user.id, email: user.email ?? '', ...wallet },
     })
   }
 
@@ -202,22 +351,26 @@ export default async (request: Request): Promise<Response> => {
     const body = (await request.json().catch(() => ({}))) as { packId?: string }
     const credits = PACK_CREDITS[body.packId ?? '']
     if (!credits) return json({ error: '无效的点数配套' }, 400)
-    await callRpc(cfg.supabaseUrl, cfg.supabaseServiceKey, 'ziwei_grant_pack', {
+    await callRpc(cfg, 'ziwei_grant_pack', {
       p_user_id: user.id,
       p_pack_id: body.packId,
       p_credits: credits,
       p_source: 'test',
     })
-    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(
-      cfg.supabaseUrl,
-      cfg.supabaseServiceKey,
-      'ziwei_get_wallet',
-      { p_user_id: user.id },
-    )
-    return json({ wallet: { email: user.email ?? '', ...wallet } })
+    const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {
+      p_user_id: user.id,
+    })
+    return json({ wallet: { userId: user.id, email: user.email ?? '', ...wallet } })
   }
 
   if (request.method === 'POST' && path === '/api/ziwei/chat') {
+    if (!cfg.geminiApiKey) {
+      return json(
+        { error: '站内 Gemini API 密钥尚未配置（你的点数安全保留，不会扣除）；你可先使用免费复制提示词。' },
+        503,
+      )
+    }
+
     const body = (await request.json().catch(() => ({}))) as {
       systemPrompt?: string
       history?: ChatTurn[]
@@ -236,12 +389,10 @@ export default async (request: Request): Promise<Response> => {
       return json({ error: `单次提问请控制在 1～${MAX_QUESTION_CHARS} 字之间` }, 400)
     }
 
-    const consume = await callRpc<{ ok: boolean; grant_id?: string; remaining?: number }>(
-      cfg.supabaseUrl,
-      cfg.supabaseServiceKey,
-      'ziwei_consume_credit',
-      { p_user_id: user.id, p_model: cfg.geminiModel },
-    )
+    const consume = await callRpc<{ ok: boolean; grant_id?: string; remaining?: number }>(cfg, 'ziwei_consume_credit', {
+      p_user_id: user.id,
+      p_model: cfg.geminiModel,
+    })
     if (!consume.ok || !consume.grant_id) {
       return json({ error: '可用点数不足或已过 30 天有效期，请先充值或兑换点数' }, 402)
     }
@@ -259,7 +410,7 @@ export default async (request: Request): Promise<Response> => {
 
         const refundAndFail = async (msg: string) => {
           try {
-            await callRpc(cfg.supabaseUrl, cfg.supabaseServiceKey, 'ziwei_refund_credit', {
+            await callRpc(cfg, 'ziwei_refund_credit', {
               p_grant_id: grantId,
               p_user_id: user.id,
             })

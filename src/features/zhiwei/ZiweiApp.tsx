@@ -14,7 +14,7 @@ import { CenterPalace } from './components/CenterPalace/CenterPalace'
 import { HoroscopePanel } from './components/HoroscopePanel/HoroscopePanel'
 import { BirthInputModal } from './components/BirthInputModal/BirthInputModal'
 import { CaseListDrawer } from './components/CaseListDrawer/CaseListDrawer'
-import { parseOAuthHash } from './state/aiClient'
+import { consumePaidReturnFlag, parseOAuthHash } from './state/aiClient'
 import { AiConsultModal, type AiConsultScene } from './components/AiConsultModal/AiConsultModal'
 import { EntryPage } from './components/EntryPage/EntryPage'
 import { ExportPromptModal } from './components/ExportPromptModal/ExportPromptModal'
@@ -80,6 +80,7 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
   const [showExport, setShowExport] = useState(false)
   const [showRectify, setShowRectify] = useState(false)
   const [showAiChat, setShowAiChat] = useState<AiConsultScene | null>(null)
+  const [justPaid, setJustPaid] = useState(false)
   const [showFaq, setShowFaq] = useState(false)
   const [bannerClosed, setBannerClosed] = useState(false)
   const t = (s: string) => toLang(s, lang)
@@ -105,9 +106,11 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
 
   useEffect(() => {
     const oauthSession = parseOAuthHash()
-    if (oauthSession) {
+    const paid = consumePaidReturnFlag()
+    if (oauthSession || paid) {
       setView('chart')
       setShowAiChat('life')
+      if (paid) setJustPaid(true)
     }
   }, [])
 
@@ -369,11 +372,16 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
                 chart={chart}
                 overlap={overlap}
                 initialScene={showAiChat}
+                justPaid={justPaid}
                 onOpenCopyModal={() => {
                   setShowAiChat(null)
+                  setJustPaid(false)
                   setShowExport(true)
                 }}
-                onClose={() => setShowAiChat(null)}
+                onClose={() => {
+                  setShowAiChat(null)
+                  setJustPaid(false)
+                }}
               />
             )}
           </>

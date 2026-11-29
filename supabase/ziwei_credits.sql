@@ -1,11 +1,52 @@
 -- ============================================================================
--- SparkAstro / 紫微斗数 Gemini 4 Carbon 点卡账本数据库脚本
--- 运行方式：在 Supabase Dashboard -> SQL Editor 中整份粘贴并 Run
+-- SparkAstro / 紫微斗数 Gemini 4 Carbon 点卡账本与 Stripe 自动入账脚本
 -- 特点：
---   1. 只存用户点数批次、兑换码与扣点流水，绝不存储生辰八字与对话内容
---   2. 每笔充值/兑换独立 30 天有效期，过期自动失效（不顺延旧批次）
---   3. FIFO 优先扣除最快到期的有效批次；所有写操作严格限制为 service_role
+--   1. 只存用户点数批次、兑换码、Stripe 订单幂等记录与扣点流水，绝不存储生辰八字与对话内容
+--   2. 每笔购买/兑换独立 30 天有效期，过期自动失效（不顺延旧批次）
+--   3. FIFO 优先扣除最快到期的有效批次；写操作通过 service_role 或 private.check_server_secret 双重鉴权
 -- ============================================================================
+
+create extension if not exists pgcrypto with schema extensions;
+
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
+
+create table if not exists private.ziwei_config (
+  key text primary key,
+  secret_sha256 text not null,
+  updated_at timestamptz not null default now()
+);
+
+insert into private.ziwei_config (key, secret_sha256)
+values ('server_secret', 'REPLACE_WITH_SHA256_HEX_OF_ZIWEI_SERVER_SECRET')
+on conflict (key) do nothing;
+
+create or replace function private.check_server_secret(p_secret text)
+returns void
+language plpgsql
+security definer
+set search_path = private, extensions
+as $$
+declare
+  v_expected text;
+begin
+  if (select auth.role()) = 'service_role' then
+    return;
+  end if;
+
+  select secret_sha256 into v_expected
+  from private.ziwei_config
+  where key = 'server_secret';
+
+  if v_expected is null
+     or v_expected = 'REPLACE_WITH_SHA256_HEX_OF_ZIWEI_SERVER_SECRET'
+     or encode(extensions.digest(coalesce(p_secret, ''), 'sha256'), 'hex') <> v_expected then
+    raise exception 'unauthorized_server_call' using errcode = '42501';
+  end if;
+end;
+$$;
+
+revoke all on function private.check_server_secret(text) from public, anon, authenticated;
 
 create table if not exists public.ziwei_credit_grants (
   id uuid primary key default gen_random_uuid(),
@@ -42,6 +83,9 @@ create table if not exists public.ziwei_code_redemptions (
   primary key (code, user_id)
 );
 
+create index if not exists idx_ziwei_redemptions_user on public.ziwei_code_redemptions (user_id);
+create index if not exists idx_ziwei_redemptions_grant on public.ziwei_code_redemptions (grant_id);
+
 create table if not exists public.ziwei_usage_logs (
   id bigserial primary key,
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -52,30 +96,103 @@ create table if not exists public.ziwei_usage_logs (
   created_at timestamptz not null default now()
 );
 
+create index if not exists idx_ziwei_usage_logs_user on public.ziwei_usage_logs (user_id);
+create index if not exists idx_ziwei_usage_logs_grant on public.ziwei_usage_logs (grant_id);
+
+create table if not exists public.ziwei_stripe_orders (
+  session_id text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  pack_id text not null,
+  credits int not null check (credits > 0),
+  amount_total int not null default 0,
+  currency text not null default 'myr',
+  grant_id uuid not null references public.ziwei_credit_grants(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_ziwei_stripe_orders_user on public.ziwei_stripe_orders (user_id);
+create index if not exists idx_ziwei_stripe_orders_grant on public.ziwei_stripe_orders (grant_id);
+
 alter table public.ziwei_credit_grants enable row level security;
 alter table public.ziwei_redeem_codes enable row level security;
 alter table public.ziwei_code_redemptions enable row level security;
 alter table public.ziwei_usage_logs enable row level security;
+alter table public.ziwei_stripe_orders enable row level security;
 
-drop policy if exists "users can read own grants" on public.ziwei_credit_grants;
-create policy "users can read own grants"
-  on public.ziwei_credit_grants for select
-  to authenticated
-  using (auth.uid() = user_id);
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies where schemaname = 'public' and tablename = 'ziwei_credit_grants' and policyname = 'users can read own grants'
+  ) then
+    create policy "users can read own grants"
+      on public.ziwei_credit_grants for select
+      to authenticated
+      using ((select auth.uid()) = user_id);
+  end if;
 
-drop policy if exists "users can read own redemptions" on public.ziwei_code_redemptions;
-create policy "users can read own redemptions"
-  on public.ziwei_code_redemptions for select
-  to authenticated
-  using (auth.uid() = user_id);
+  if not exists (
+    select 1 from pg_policies where schemaname = 'public' and tablename = 'ziwei_code_redemptions' and policyname = 'users can read own redemptions'
+  ) then
+    create policy "users can read own redemptions"
+      on public.ziwei_code_redemptions for select
+      to authenticated
+      using ((select auth.uid()) = user_id);
+  end if;
 
--- 1) 查询有效钱包（仅统计未过期且剩余 > 0 的批次）
-create or replace function public.ziwei_get_wallet(p_user_id uuid)
+  if not exists (
+    select 1 from pg_policies where schemaname = 'public' and tablename = 'ziwei_stripe_orders' and policyname = 'users can read own stripe orders'
+  ) then
+    create policy "users can read own stripe orders"
+      on public.ziwei_stripe_orders for select
+      to authenticated
+      using ((select auth.uid()) = user_id);
+  end if;
+
+  if not exists (
+    select 1 from pg_policies where schemaname = 'public' and tablename = 'ziwei_usage_logs' and policyname = 'users can read own usage logs'
+  ) then
+    create policy "users can read own usage logs"
+      on public.ziwei_usage_logs for select
+      to authenticated
+      using ((select auth.uid()) = user_id);
+  end if;
+
+  if not exists (
+    select 1 from pg_policies where schemaname = 'public' and tablename = 'ziwei_redeem_codes' and policyname = 'no direct public access to redeem codes'
+  ) then
+    create policy "no direct public access to redeem codes"
+      on public.ziwei_redeem_codes for select
+      to anon, authenticated
+      using (false);
+  end if;
+end
+$$;
+
+-- 0) 轻量心跳（防止免费库长期无访问休眠）
+create or replace function public.ziwei_ping()
 returns jsonb
 language sql
+security invoker
+set search_path = public
+as $$
+  select jsonb_build_object('ok', true, 'ts', now());
+$$;
+
+-- 1) 查询有效钱包（仅统计未过期且剩余 > 0 的批次）
+create or replace function public.ziwei_get_wallet(
+  p_user_id uuid,
+  p_server_secret text default null
+)
+returns jsonb
+language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_result jsonb;
+begin
+  perform private.check_server_secret(p_server_secret);
+
   with active as (
     select
       id,
@@ -92,11 +209,18 @@ as $$
   select jsonb_build_object(
     'balance', coalesce((select sum(remaining)::int from active), 0),
     'grants', coalesce((select jsonb_agg(to_jsonb(active.*)) from active), '[]'::jsonb)
-  );
+  ) into v_result;
+
+  return v_result;
+end;
 $$;
 
 -- 2) FIFO 原子扣减 1 次（优先扣最快到期的未过期批次）
-create or replace function public.ziwei_consume_credit(p_user_id uuid, p_model text default 'gemini-4-carbon')
+create or replace function public.ziwei_consume_credit(
+  p_user_id uuid,
+  p_model text default 'gemini-4-carbon',
+  p_server_secret text default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -106,6 +230,8 @@ declare
   v_grant_id uuid;
   v_balance int;
 begin
+  perform private.check_server_secret(p_server_secret);
+
   select id into v_grant_id
   from public.ziwei_credit_grants
   where user_id = p_user_id
@@ -137,13 +263,19 @@ end;
 $$;
 
 -- 3) 失败自动退还 1 次（原批次恢复，上限不超过 credits_total）
-create or replace function public.ziwei_refund_credit(p_grant_id uuid, p_user_id uuid)
+create or replace function public.ziwei_refund_credit(
+  p_grant_id uuid,
+  p_user_id uuid,
+  p_server_secret text default null
+)
 returns jsonb
 language plpgsql
 security definer
 set search_path = public
 as $$
 begin
+  perform private.check_server_secret(p_server_secret);
+
   update public.ziwei_credit_grants
   set credits_remaining = least(credits_total, credits_remaining + 1)
   where id = p_grant_id
@@ -157,7 +289,11 @@ end;
 $$;
 
 -- 4) 兑换码充值（独立 30 天有效期，不顺延旧点数；同一用户同一码限领 1 次）
-create or replace function public.ziwei_redeem_code(p_user_id uuid, p_code text)
+create or replace function public.ziwei_redeem_code(
+  p_user_id uuid,
+  p_code text,
+  p_server_secret text default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -168,6 +304,8 @@ declare
   v_row public.ziwei_redeem_codes%rowtype;
   v_grant_id uuid;
 begin
+  perform private.check_server_secret(p_server_secret);
+
   if v_clean = '' then
     return jsonb_build_object('ok', false, 'message', '请输入有效的兑换码');
   end if;
@@ -225,12 +363,13 @@ begin
 end;
 $$;
 
--- 5) 配套充值入账（供测试充值及后续 Stripe / CHIP Webhook 调用；独立 30 天过期）
+-- 5) 配套充值入账（供测试充值及人工发放；独立 30 天过期）
 create or replace function public.ziwei_grant_pack(
   p_user_id uuid,
   p_pack_id text,
   p_credits int,
-  p_source text default 'test'
+  p_source text default 'test',
+  p_server_secret text default null
 )
 returns jsonb
 language plpgsql
@@ -240,6 +379,8 @@ as $$
 declare
   v_grant_id uuid;
 begin
+  perform private.check_server_secret(p_server_secret);
+
   if p_credits is null or p_credits <= 0 then
     return jsonb_build_object('ok', false, 'error', 'invalid_credits');
   end if;
@@ -262,18 +403,79 @@ begin
 end;
 $$;
 
--- 收紧权限：仅允许服务端 service_role 调用全部 RPC，禁止浏览器 anon/authenticated 直接篡改点数
-revoke all on function public.ziwei_get_wallet(uuid) from public, anon, authenticated;
-revoke all on function public.ziwei_consume_credit(uuid, text) from public, anon, authenticated;
-revoke all on function public.ziwei_refund_credit(uuid, uuid) from public, anon, authenticated;
-revoke all on function public.ziwei_redeem_code(uuid, text) from public, anon, authenticated;
-revoke all on function public.ziwei_grant_pack(uuid, text, int, text) from public, anon, authenticated;
+-- 6) Stripe Checkout Webhook 幂等入账（独立 30 天过期，事务锁防并发重复回调）
+create or replace function public.ziwei_grant_stripe_payment(
+  p_session_id text,
+  p_pack_id text,
+  p_credits int,
+  p_user_id uuid default null,
+  p_customer_email text default null,
+  p_amount_total int default 0,
+  p_currency text default 'myr',
+  p_server_secret text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := p_user_id;
+  v_grant_id uuid;
+begin
+  perform private.check_server_secret(p_server_secret);
 
-grant execute on function public.ziwei_get_wallet(uuid) to service_role;
-grant execute on function public.ziwei_consume_credit(uuid, text) to service_role;
-grant execute on function public.ziwei_refund_credit(uuid, uuid) to service_role;
-grant execute on function public.ziwei_redeem_code(uuid, text) to service_role;
-grant execute on function public.ziwei_grant_pack(uuid, text, int, text) to service_role;
+  if coalesce(trim(p_session_id), '') = '' or p_credits is null or p_credits <= 0 then
+    return jsonb_build_object('ok', false, 'error', 'invalid_payment_payload');
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext(p_session_id));
+
+  if exists (select 1 from public.ziwei_stripe_orders where session_id = p_session_id) then
+    return jsonb_build_object('ok', true, 'duplicate', true);
+  end if;
+
+  if v_uid is null and coalesce(trim(p_customer_email), '') <> '' then
+    select id into v_uid
+    from auth.users
+    where lower(email) = lower(trim(p_customer_email))
+    order by created_at asc
+    limit 1;
+  end if;
+
+  if v_uid is null or not exists (select 1 from auth.users where id = v_uid) then
+    return jsonb_build_object('ok', false, 'error', 'user_not_found');
+  end if;
+
+  insert into public.ziwei_credit_grants (user_id, pack_id, source, credits_total, credits_remaining, expires_at)
+  values (
+    v_uid,
+    p_pack_id,
+    'stripe',
+    p_credits,
+    p_credits,
+    now() + interval '30 days'
+  )
+  returning id into v_grant_id;
+
+  insert into public.ziwei_stripe_orders (session_id, user_id, pack_id, credits, amount_total, currency, grant_id)
+  values (p_session_id, v_uid, p_pack_id, p_credits, coalesce(p_amount_total, 0), coalesce(p_currency, 'myr'), v_grant_id);
+
+  insert into public.ziwei_usage_logs (user_id, grant_id, delta, reason)
+  values (v_uid, v_grant_id, p_credits, 'stripe:' || p_session_id);
+
+  return jsonb_build_object('ok', true, 'duplicate', false, 'grant_id', v_grant_id, 'credits_added', p_credits);
+end;
+$$;
+
+-- 允许 Edge Function 经 anon/service_role 调用 RPC，由 private.check_server_secret 校验密钥
+grant execute on function public.ziwei_ping() to anon, authenticated, service_role;
+grant execute on function public.ziwei_get_wallet(uuid, text) to anon, authenticated, service_role;
+grant execute on function public.ziwei_consume_credit(uuid, text, text) to anon, authenticated, service_role;
+grant execute on function public.ziwei_refund_credit(uuid, uuid, text) to anon, authenticated, service_role;
+grant execute on function public.ziwei_redeem_code(uuid, text, text) to anon, authenticated, service_role;
+grant execute on function public.ziwei_grant_pack(uuid, text, int, text, text) to anon, authenticated, service_role;
+grant execute on function public.ziwei_grant_stripe_payment(text, text, int, uuid, text, int, text, text) to anon, authenticated, service_role;
 
 -- 预置 3 个测试/体验兑换码（上线后可随时在表里改 max_uses 或停用）
 insert into public.ziwei_redeem_codes (code, credits, valid_days, max_uses, note)

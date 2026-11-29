@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ResolvedBirth } from '../../core/calendar'
 import { BRANCHES, mod12 } from '../../core/constants/base'
 import {
-  CREDIT_PACKS, MAX_QUESTION_CHARS, validateUserQuestion,
+  CREDIT_PACKS, MAX_QUESTION_CHARS, buildStripePaymentUrl, validateUserQuestion,
   type ChatTurn, type PackId, type WalletState,
 } from '../../core/aiChat'
 import {
@@ -27,6 +27,7 @@ interface Props {
   chart: Chart
   overlap?: string[][]
   initialScene?: AiConsultScene
+  justPaid?: boolean
   /** 切换到免费「复制提示词」窗口 */
   onOpenCopyModal: () => void
   onClose: () => void
@@ -64,7 +65,7 @@ const fmtDate = (iso: string) => {
   return `${y}-${m}-${day}`
 }
 
-export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', onOpenCopyModal, onClose }: Props) {
+export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', justPaid = false, onOpenCopyModal, onClose }: Props) {
   const t = useT()
   const lang = useLang()
   const birthYear = birth.ziwei.lunarYear
@@ -90,13 +91,15 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
   const [config, setConfig] = useState<ApiConfig | null>(null)
   const [session, setSession] = useState<AuthSession | null>(() => loadAuthSession())
   const [wallet, setWallet] = useState<WalletState | null>(null)
-  const [showWallet, setShowWallet] = useState(false)
+  const [showWallet, setShowWallet] = useState(justPaid)
   const [emailInput, setEmailInput] = useState('')
   const [otpInput, setOtpInput] = useState('')
   const [otpSent, setOtpSent] = useState(false)
   const [authBusy, setAuthBusy] = useState(false)
   const [voucherCode, setVoucherCode] = useState('')
-  const [walletMsg, setWalletMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const [walletMsg, setWalletMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(() =>
+    justPaid ? { kind: 'ok', text: '🎉 付款成功！正在同步你的点数（30 天内有效）…' } : null,
+  )
 
   // 对话状态
   const [messages, setMessages] = useState<ChatTurn[]>([])
@@ -134,18 +137,26 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
 
   useEffect(() => {
     let alive = true
+    const timers: number[] = []
     fetchApiConfig().then((cfg) => {
       if (!alive) return
       setConfig(cfg)
       const s = loadAuthSession()
       setSession(s)
-      if (cfg.configured && s) void refreshWallet(cfg, s)
+      if (cfg.configured && s) {
+        void refreshWallet(cfg, s)
+        if (justPaid) {
+          timers.push(window.setTimeout(() => { if (alive) void refreshWallet(cfg, s) }, 1500))
+          timers.push(window.setTimeout(() => { if (alive) void refreshWallet(cfg, s) }, 4500))
+        }
+      }
     })
     return () => {
       alive = false
+      for (const id of timers) clearTimeout(id)
       abortRef.current?.abort()
     }
-  }, [])
+  }, [justPaid])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -184,7 +195,7 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
     try {
       await sendEmailOtp(config.supabaseUrl, config.supabaseAnonKey, emailInput)
       setOtpSent(true)
-      setWalletMsg({ kind: 'ok', text: '6 位数字验证码已发送至你的邮箱，请查收。' })
+      setWalletMsg({ kind: 'ok', text: '登录邮件已发送！请去邮箱点击登录链接（若邮件内含 6 位验证码也可在下方输入）。' })
     } catch (e) {
       setWalletMsg({ kind: 'err', text: e instanceof Error ? e.message : '发送失败' })
     } finally {
@@ -256,6 +267,10 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
     if (!config?.configured) {
       setShowWallet(true)
       setChatErr('站内 AI 接口尚未配置环境变量，请先配置或点击下方「免费复制提示词」。')
+      return
+    }
+    if (!config.aiConfigured) {
+      setChatErr('站内 Gemini API 密钥尚未配置（你的点数安全保留，不会扣除）；你可先点击右上角「免费复制提示词」。')
       return
     }
     const token = await getValidToken(config.supabaseUrl, config.supabaseAnonKey)
@@ -412,12 +427,16 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
                     <div className="font-bold text-[#003054]">{t('登录账号管理你的 30 天点数钱包')}</div>
                     <div className="text-[12px] text-[#4A6072]">{t('更换手机或浏览器也能同步剩余次数；生辰盘面仍只保留在本机。')}</div>
                   </div>
-                  <button type="button" onClick={() => startGoogleLogin(config.supabaseUrl)} className={primaryBtnCls + ' px-3.5 py-1.5 text-[13px]'}>
-                    🔑 {t('Google 一键登录')}
-                  </button>
+                  {config.googleAuthEnabled && (
+                    <button type="button" onClick={() => startGoogleLogin(config.supabaseUrl)} className={primaryBtnCls + ' px-3.5 py-1.5 text-[13px]'}>
+                      🔑 {t('Google 一键登录')}
+                    </button>
+                  )}
                 </div>
-                <div className="border-t border-[#003054]/15 pt-2.5">
-                  <div className="mb-1 text-[12px] font-bold text-[#003054]">{t('或使用邮箱 6 位验证码免密登录')}</div>
+                <div className={config.googleAuthEnabled ? 'border-t border-[#003054]/15 pt-2.5' : ''}>
+                  <div className="mb-1 text-[12px] font-bold text-[#003054]">
+                    {t(config.googleAuthEnabled ? '或使用邮箱免密登录（支持一键登录链接或 6 位验证码）' : '使用邮箱免密登录（支持一键登录链接或 6 位验证码）')}
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     <input
                       type="email"
@@ -426,8 +445,8 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
                       value={emailInput}
                       onChange={(e) => setEmailInput(e.target.value)}
                     />
-                    <button type="button" disabled={authBusy || !emailInput.trim()} onClick={handleSendOtp} className={btnCls + ' h-9'}>
-                      {t(otpSent ? '重新发送' : '发送验证码')}
+                    <button type="button" disabled={authBusy || !emailInput.trim()} onClick={handleSendOtp} className={primaryBtnCls + ' h-9 px-3.5 text-[12.5px]'}>
+                      {t(otpSent ? '重新发送' : '发送登录邮件')}
                     </button>
                   </div>
                   {otpSent && (
@@ -500,20 +519,35 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
                           {t(p.unitNote)} · {t('30 天有效')}
                         </div>
                       </div>
-                      <div className="mt-2.5">
-                        {config.allowTestTopup ? (
+                      <div className="mt-2.5 flex flex-col gap-1.5">
+                        {(() => {
+                          const payLink = config.paymentLinks?.[p.id]
+                          const uid = wallet?.userId || session.userId
+                          if (payLink && uid) {
+                            return (
+                              <a
+                                href={buildStripePaymentUrl(payLink, uid, wallet?.email || session.email)}
+                                className={(p.popular ? primaryBtnCls : btnCls) + ' block w-full py-1.5 text-center text-[12.5px] no-underline'}
+                              >
+                                💳 {t(`立即购买 RM ${p.priceMyr}`)}
+                              </a>
+                            )
+                          }
+                          return !config.allowTestTopup ? (
+                            <span className="block rounded border border-dashed border-[#94A3B8] py-1 text-center text-[11px] text-[#4A6072]">
+                              {t('即将开放线上付款')}
+                            </span>
+                          ) : null
+                        })()}
+                        {config.allowTestTopup && (
                           <button
                             type="button"
                             disabled={authBusy}
                             onClick={() => handleTestTopup(p.id)}
-                            className={(p.popular ? primaryBtnCls : btnCls) + ' w-full py-1 text-[12px]'}
+                            className={btnCls + ' w-full py-1 text-[12px]'}
                           >
                             ⚡ {t(`测试充 +${p.totalCredits} 次`)}
                           </button>
-                        ) : (
-                          <span className="block rounded border border-dashed border-[#94A3B8] py-1 text-center text-[11px] text-[#4A6072]">
-                            {t('即将开放线上付款')}
-                          </span>
                         )}
                       </div>
                     </div>
@@ -523,6 +557,11 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', o
                 <div className="text-[11.5px] text-[#4A6072]">
                   {t('规则说明：每次初批或追问扣 1 次；每笔点数自购买或兑换起满 30 天自动失效（不顺延）；不绑定单一命盘，可帮自己与家人朋友分析。')}
                 </div>
+                {!config.aiConfigured && (
+                  <div className="rounded border border-[#F8961D] bg-white px-2.5 py-1.5 text-[11.5px] text-[#A85600]">
+                    ✅ {t('账号登录、Stripe 线上购点与兑换码均已上线；待填入 GEMINI_API_KEY 后即可直接提问。')}
+                  </div>
+                )}
 
                 {/* 兑换码充值 */}
                 <div className="flex flex-wrap items-center gap-2 border-t border-[#003054]/15 pt-2">
