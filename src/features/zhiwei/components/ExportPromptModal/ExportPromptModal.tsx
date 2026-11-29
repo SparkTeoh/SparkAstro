@@ -20,13 +20,15 @@ interface Props {
   initialMode?: PromptMode
   /** 切换到独立的「🔍 AI 时辰定盘印证」弹窗 */
   onSwitchToRectify?: () => void
+  /** 切换到站内直连「⚡ AI 大师直批 · Gemini 4 Carbon」窗口 */
+  onOpenAiChat?: () => void
   onClose: () => void
 }
 
 const chipCls = (on: boolean) => `rounded-full border-[1.5px] px-3 py-1.5 text-left text-[13px] leading-[18px] transition-colors ${segCls(on)}`
 const segBtn = (on: boolean) => `rounded-md border-[1.5px] px-3 py-1.5 text-[13px] ${segCls(on)}`
 
-export function ExportPromptModal({ birth, chart, overlap, initialMode = 'life', onSwitchToRectify, onClose }: Props) {
+export function ExportPromptModal({ birth, chart, overlap, initialMode = 'life', onSwitchToRectify, onOpenAiChat, onClose }: Props) {
   const t = useT()
   const lang = useLang()
   const birthYear = birth.ziwei.lunarYear
@@ -188,12 +190,21 @@ export function ExportPromptModal({ birth, chart, overlap, initialMode = 'life',
   return (
     <Modal title={t('✨ AI 详批提示词')} onClose={onClose} wide>
       <div className="flex flex-col gap-3 text-[13px] text-[#003054]">
-        {onSwitchToRectify && (
+        {(onSwitchToRectify || onOpenAiChat) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#003054]/20 bg-[#FFFBEB] px-3 py-1.5 text-[12px] text-[#003054]">
             <span>{t(EXPORT_UI_TEXT.rectifyJumpPrefix)}</span>
-            <button type="button" onClick={onSwitchToRectify} className="font-bold text-[#A85600] underline hover:text-[#003054]">
-              {t(EXPORT_UI_TEXT.rectifyJumpBtn)}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {onSwitchToRectify && (
+                <button type="button" onClick={onSwitchToRectify} className="font-bold text-[#A85600] underline hover:text-[#003054]">
+                  {t(EXPORT_UI_TEXT.rectifyJumpBtn)}
+                </button>
+              )}
+              {onOpenAiChat && (
+                <button type="button" onClick={onOpenAiChat} className="font-bold text-[#003054] underline hover:text-[#A85600]">
+                  ⚡ {t('不想自己复制？直接在站内用 Carbon 回答 →')}
+                </button>
+              )}
+            </div>
           </div>
         )}
         <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label={t('提示词模式')}>

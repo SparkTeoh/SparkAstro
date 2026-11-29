@@ -61,3 +61,7 @@
   from = "/ziwei"
   to = "/zhiwei"
   status = 301
+
+[[edge_functions]]
+  path = "/api/ziwei/*"
+  function = "ziwei-api"

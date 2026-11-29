@@ -14,6 +14,8 @@ import { CenterPalace } from './components/CenterPalace/CenterPalace'
 import { HoroscopePanel } from './components/HoroscopePanel/HoroscopePanel'
 import { BirthInputModal } from './components/BirthInputModal/BirthInputModal'
 import { CaseListDrawer } from './components/CaseListDrawer/CaseListDrawer'
+import { parseOAuthHash } from './state/aiClient'
+import { AiConsultModal, type AiConsultScene } from './components/AiConsultModal/AiConsultModal'
 import { EntryPage } from './components/EntryPage/EntryPage'
 import { ExportPromptModal } from './components/ExportPromptModal/ExportPromptModal'
 import { FaqModal } from './components/FaqSection/FaqSection'
@@ -77,6 +79,7 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
   const [showCases, setShowCases] = useState(false)
   const [showExport, setShowExport] = useState(false)
   const [showRectify, setShowRectify] = useState(false)
+  const [showAiChat, setShowAiChat] = useState<AiConsultScene | null>(null)
   const [showFaq, setShowFaq] = useState(false)
   const [bannerClosed, setBannerClosed] = useState(false)
   const t = (s: string) => toLang(s, lang)
@@ -99,6 +102,14 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
     setSel(s)
     setActive(null)
   }
+
+  useEffect(() => {
+    const oauthSession = parseOAuthHash()
+    if (oauthSession) {
+      setView('chart')
+      setShowAiChat('life')
+    }
+  }, [])
 
   useEffect(() => {
     try {
@@ -152,6 +163,7 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
     setShowCases(false)
     setShowExport(false)
     setShowRectify(false)
+    setShowAiChat(null)
     setShowFaq(false)
     setEdit(null)
     setView('entry')
@@ -229,9 +241,11 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
               <div className="ml-auto flex items-center gap-1.5 pb-[3px] pr-[3px]">
                 {faqBtn}
                 {langBtn}
-                <button className={primaryBtnCls + ' px-2.5 py-1.5 text-[13px]'} onClick={() => setShowExport(true)}>
-                  ✨ {t('AI 详批')}
-                  <span className="hidden sm:inline">{t('提示词')}</span>
+                <button className={navBtn} onClick={() => setShowExport(true)} title={t('免费复制 AI 详批提示词')}>
+                  📋 {t('提示词')}
+                </button>
+                <button className={primaryBtnCls + ' px-2.5 py-1.5 text-[13px]'} onClick={() => setShowAiChat('life')}>
+                  ⚡ {t('AI 直批')}
                 </button>
               </div>
             </header>
@@ -341,10 +355,27 @@ export default function App({ backHref }: ZiweiAppProps = {}) {
                   setShowExport(false)
                   setShowRectify(true)
                 }}
+                onOpenAiChat={() => {
+                  setShowExport(false)
+                  setShowAiChat('life')
+                }}
                 onClose={() => setShowExport(false)}
               />
             )}
             {showRectify && <RectifyPromptModal birth={birth} chart={chart} onClose={() => setShowRectify(false)} />}
+            {showAiChat && (
+              <AiConsultModal
+                birth={birth}
+                chart={chart}
+                overlap={overlap}
+                initialScene={showAiChat}
+                onOpenCopyModal={() => {
+                  setShowAiChat(null)
+                  setShowExport(true)
+                }}
+                onClose={() => setShowAiChat(null)}
+              />
+            )}
           </>
         )}
         {showFaq && (
