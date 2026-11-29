@@ -477,10 +477,7 @@ grant execute on function public.ziwei_redeem_code(uuid, text, text) to anon, au
 grant execute on function public.ziwei_grant_pack(uuid, text, int, text, text) to anon, authenticated, service_role;
 grant execute on function public.ziwei_grant_stripe_payment(text, text, int, uuid, text, int, text, text) to anon, authenticated, service_role;
 
--- 预置 3 个测试/体验兑换码（上线后可随时在表里改 max_uses 或停用）
-insert into public.ziwei_redeem_codes (code, credits, valid_days, max_uses, note)
-values
-  ('SPARK10', 10, 30, 50, '10次体验兑换码（RM 10 档）'),
-  ('SPARK23', 23, 30, 50, '23次进阶兑换码（RM 20 送 3 档）'),
-  ('SPARK65', 65, 30, 20, '65次深度兑换码（RM 50 送 15 档）')
-on conflict (code) do nothing;
+-- 体验兑换码：不要写进本仓库（仓库是公开的，写进来等于把免费点数送给所有人）。
+-- 需要发码时，直接在 Supabase SQL Editor 里执行，码要够长、够随机，并限制总次数，例如：
+--   insert into public.ziwei_redeem_codes (code, credits, valid_days, max_uses, note)
+--   values (upper(encode(extensions.gen_random_bytes(6), 'hex')), 10, 30, 1, '给某某的体验码');

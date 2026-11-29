@@ -2,7 +2,7 @@
 
 以下项目和后端接口已全部通过自动化连接并部署完成：
 - **Supabase 独立免费项目**：`sparkastro-ziwei`（`mllifyavsiytamdrtueg`，新加坡节点 `ap-southeast-1`）
-  - 已建好 5 张表（`ziwei_credit_grants`、`ziwei_redeem_codes`、`ziwei_code_redemptions`、`ziwei_usage_logs`、`ziwei_stripe_orders`）+ 30 天 FIFO 扣点 / 退款 / Stripe 幂等入账函数 + 3 个体验兑换码（`SPARK10` / `SPARK23` / `SPARK65`）。
+  - 已建好 5 张表（`ziwei_credit_grants`、`ziwei_redeem_codes`、`ziwei_code_redemptions`、`ziwei_usage_logs`、`ziwei_stripe_orders`）+ 30 天 FIFO 扣点 / 退款 / Stripe 幂等入账函数。体验兑换码不写进仓库，需要时在 SQL Editor 里单独生成（见 `ziwei_credits.sql` 末尾说明）。
 - **Stripe 正式收款产品（FINSPARK SDN BHD）**：
   - `RM 10 · 10 次提问包`
   - `RM 20 · 23 次进阶包（送 3 次）`

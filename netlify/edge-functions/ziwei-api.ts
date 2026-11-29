@@ -7,6 +7,13 @@ declare const Deno: {
 const MAX_QUESTION_CHARS = 500
 const SLIDING_WINDOW_PAIRS = 6
 const MAX_HISTORY_SUMMARY_CHARS = 800
+// 成本封顶：以下内容都由浏览器上传，必须在服务器端限长，防止单次提问被恶意灌入超长内容
+// 实测最长的真实命盘提示词（定盘印证 · 前后三时辰）约 3.8 万字
+const MAX_SYSTEM_PROMPT_CHARS = 40_000
+const MAX_HISTORY_TURNS_IN = 200
+const MAX_USER_TURN_CHARS = MAX_QUESTION_CHARS
+const MAX_MODEL_TURN_CHARS = 6_000
+const MAX_RECENT_WINDOW_CHARS = 24_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const PACK_CREDITS: Record<string, number> = {
@@ -149,12 +156,17 @@ const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
     }
   }
   if (out.length > 0 && out[out.length - 1].role === 'user') out.pop()
-  return out
+  return out.map((t) => {
+    const lim = t.role === 'user' ? MAX_USER_TURN_CHARS : MAX_MODEL_TURN_CHARS
+    return t.text.length > lim ? { role: t.role, text: t.text.slice(0, lim) + '…' } : t
+  })
 }
 
-const buildCarbonContents = (history: ChatTurn[], newQuestion: string) => {
-  const clean = normalizeTurns(history)
-  const windowSize = SLIDING_WINDOW_PAIRS * 2
+const buildCarbonContents = (clean: ChatTurn[], newQuestion: string) => {
+  let windowSize = Math.min(SLIDING_WINDOW_PAIRS * 2, clean.length)
+  // 最近窗口总字数超标时，把最早的几轮挪进摘要，保证每次请求的输入量有上限
+  const tailChars = (n: number) => clean.slice(clean.length - n).reduce((s, t) => s + t.text.length, 0)
+  while (windowSize > 2 && tailChars(windowSize) > MAX_RECENT_WINDOW_CHARS) windowSize -= 2
   const contents: { role: 'user' | 'model'; parts: { text: string }[] }[] = []
 
   if (clean.length > windowSize) {
@@ -379,10 +391,15 @@ export default async (request: Request): Promise<Response> => {
     }
     const systemPrompt = (body.systemPrompt ?? '').trim()
     const userMessage = (body.userMessage ?? '').trim()
-    const history = Array.isArray(body.history) ? body.history : []
-    const isFirstTurn = Boolean(body.isFirstTurn)
+    const rawHistory = Array.isArray(body.history) ? body.history : []
+    if (rawHistory.length > MAX_HISTORY_TURNS_IN) {
+      return json({ error: '对话轮数过多，请重新打开窗口开始新的对话' }, 400)
+    }
+    const history = normalizeTurns(rawHistory)
+    // 是否首问由服务器根据真实历史判断，不信任前端传来的 isFirstTurn（它决定思考档位与输出上限）
+    const isFirstTurn = history.length === 0
 
-    if (!systemPrompt || systemPrompt.length > 60_000) {
+    if (!systemPrompt || systemPrompt.length > MAX_SYSTEM_PROMPT_CHARS) {
       return json({ error: '命盘上下文长度异常，请重新打开窗口' }, 400)
     }
     if (!userMessage || userMessage.length > MAX_QUESTION_CHARS) {
