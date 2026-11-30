@@ -5,13 +5,13 @@ export interface AuthSession {
   refreshToken: string
   expiresAt: number
   userId: string
+  phone: string
   email: string
 }
 
 export interface ApiConfig {
   configured: boolean
   aiConfigured: boolean
-  googleAuthEnabled: boolean
   supabaseUrl: string
   supabaseAnonKey: string
   allowTestTopup: boolean
@@ -21,10 +21,10 @@ export interface ApiConfig {
 
 const AUTH_KEY = 'ziwei-carbon-auth'
 
-const decodeJwtClaims = (jwt: string): { sub: string; email: string } => {
+const decodeJwtClaims = (jwt: string): { sub: string; phone: string; email: string } => {
   try {
     const payload = jwt.split('.')[1]
-    if (!payload) return { sub: '', email: '' }
+    if (!payload) return { sub: '', phone: '', email: '' }
     const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
     const json = decodeURIComponent(
       atob(base64)
@@ -32,10 +32,10 @@ const decodeJwtClaims = (jwt: string): { sub: string; email: string } => {
         .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
         .join(''),
     )
-    const obj = JSON.parse(json) as { sub?: string; email?: string }
-    return { sub: obj.sub ?? '', email: obj.email ?? '' }
+    const obj = JSON.parse(json) as { sub?: string; phone?: string; email?: string }
+    return { sub: obj.sub ?? '', phone: obj.phone ?? '', email: obj.email ?? '' }
   } catch {
-    return { sub: '', email: '' }
+    return { sub: '', phone: '', email: '' }
   }
 }
 
@@ -51,6 +51,7 @@ export const loadAuthSession = (): AuthSession | null => {
       refreshToken: s.refreshToken,
       expiresAt: s.expiresAt ?? 0,
       userId: s.userId ?? claims.sub,
+      phone: s.phone ?? claims.phone,
       email: s.email ?? claims.email,
     }
   } catch {
@@ -67,7 +68,7 @@ export const saveAuthSession = (s: AuthSession | null) => {
   }
 }
 
-/** 处理 Google OAuth / Email Magic Link 回跳 URL hash（#access_token=...）并清理地址栏 */
+/** 处理 OAuth 回跳 URL hash（#access_token=...）并清理地址栏 */
 export const parseOAuthHash = (): AuthSession | null => {
   try {
     const hash = window.location.hash
@@ -83,6 +84,7 @@ export const parseOAuthHash = (): AuthSession | null => {
       refreshToken,
       expiresAt: Date.now() + expiresIn * 1000,
       userId: claims.sub,
+      phone: claims.phone,
       email: claims.email,
     }
     saveAuthSession(session)
@@ -118,7 +120,6 @@ export const fetchApiConfig = async (): Promise<ApiConfig> => {
     return {
       configured: Boolean(data.configured),
       aiConfigured: Boolean(data.aiConfigured),
-      googleAuthEnabled: Boolean(data.googleAuthEnabled),
       supabaseUrl: data.supabaseUrl ?? '',
       supabaseAnonKey: data.supabaseAnonKey ?? '',
       allowTestTopup: Boolean(data.allowTestTopup),
@@ -129,7 +130,6 @@ export const fetchApiConfig = async (): Promise<ApiConfig> => {
     return {
       configured: false,
       aiConfigured: false,
-      googleAuthEnabled: false,
       supabaseUrl: '',
       supabaseAnonKey: '',
       allowTestTopup: false,
@@ -139,47 +139,49 @@ export const fetchApiConfig = async (): Promise<ApiConfig> => {
   }
 }
 
-export const startGoogleLogin = (supabaseUrl: string) => {
-  const redirect = window.location.origin + window.location.pathname
-  window.location.href = `${supabaseUrl.replace(/\/$/, '')}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(redirect)}`
-}
-
 const sbErrorMessage = async (res: Response, fallback: string) => {
   try {
     const d = (await res.json()) as { msg?: string; error_description?: string; message?: string; error?: string }
-    return d.msg || d.error_description || d.message || d.error || fallback
+    const raw = d.msg || d.error_description || d.message || d.error || fallback
+    if (res.status === 429 || /rate|seconds|over_sms|too many/i.test(raw)) {
+      return '验证码发送过于频繁，请稍候 60 秒再试'
+    }
+    if (/token.*expired|invalid.*otp|otp.*expired/i.test(raw)) {
+      return '验证码错误或已过期，请核对或重新获取'
+    }
+    return raw
   } catch {
-    return fallback
+    return res.status === 429 ? '验证码发送过于频繁，请稍候 60 秒再试' : fallback
   }
 }
 
-export const sendEmailOtp = async (supabaseUrl: string, anonKey: string, email: string): Promise<void> => {
-  const redirect = window.location.origin + window.location.pathname
-  const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/otp?redirect_to=${encodeURIComponent(redirect)}`, {
+/** 通过 Supabase + Twilio 发送 WhatsApp 6 位一次性验证码 */
+export const sendWhatsAppOtp = async (supabaseUrl: string, anonKey: string, phoneE164: string): Promise<void> => {
+  const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/otp`, {
     method: 'POST',
     headers: { apikey: anonKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email.trim(), create_user: true }),
+    body: JSON.stringify({ phone: phoneE164, channel: 'whatsapp', create_user: true }),
   })
-  if (!res.ok) throw new Error(await sbErrorMessage(res, '发送验证码失败，请检查邮箱格式'))
+  if (!res.ok) throw new Error(await sbErrorMessage(res, '发送 WhatsApp 验证码失败，请检查手机号码'))
 }
 
-export const verifyEmailOtp = async (
+export const verifyWhatsAppOtp = async (
   supabaseUrl: string,
   anonKey: string,
-  email: string,
+  phoneE164: string,
   token: string,
 ): Promise<AuthSession> => {
   const res = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/verify`, {
     method: 'POST',
     headers: { apikey: anonKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'email', email: email.trim(), token: token.trim() }),
+    body: JSON.stringify({ type: 'sms', phone: phoneE164, token: token.trim() }),
   })
   if (!res.ok) throw new Error(await sbErrorMessage(res, '验证码错误或已过期'))
   const data = (await res.json()) as {
     access_token?: string
     refresh_token?: string
     expires_in?: number
-    user?: { id?: string; email?: string }
+    user?: { id?: string; phone?: string; email?: string }
   }
   if (!data.access_token || !data.refresh_token) throw new Error('登录状态无效，请重试')
   const claims = decodeJwtClaims(data.access_token)
@@ -188,6 +190,7 @@ export const verifyEmailOtp = async (
     refreshToken: data.refresh_token,
     expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
     userId: data.user?.id ?? claims.sub,
+    phone: data.user?.phone ?? claims.phone ?? phoneE164,
     email: data.user?.email ?? claims.email,
   }
   saveAuthSession(session)
@@ -214,7 +217,7 @@ export const getValidToken = async (supabaseUrl: string, anonKey: string): Promi
       access_token?: string
       refresh_token?: string
       expires_in?: number
-      user?: { id?: string; email?: string }
+      user?: { id?: string; phone?: string; email?: string }
     }
     if (!data.access_token || !data.refresh_token) {
       saveAuthSession(null)
@@ -226,6 +229,7 @@ export const getValidToken = async (supabaseUrl: string, anonKey: string): Promi
       refreshToken: data.refresh_token,
       expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
       userId: data.user?.id ?? claims.sub ?? cur.userId,
+      phone: data.user?.phone ?? claims.phone ?? cur.phone,
       email: data.user?.email ?? claims.email ?? cur.email,
     }
     saveAuthSession(next)

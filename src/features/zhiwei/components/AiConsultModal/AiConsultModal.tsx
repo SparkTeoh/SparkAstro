@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ResolvedBirth } from '../../core/calendar'
 import { BRANCHES, mod12 } from '../../core/constants/base'
 import {
-  CREDIT_PACKS, MAX_QUESTION_CHARS, buildStripePaymentUrl, validateUserQuestion,
+  CREDIT_PACKS, MAX_QUESTION_CHARS, PHONE_COUNTRIES, buildStripePaymentUrl,
+  formatAccountLabel, normalizePhoneE164, validateUserQuestion,
   type ChatTurn, type PackId, type WalletState,
 } from '../../core/aiChat'
 import {
@@ -12,7 +13,7 @@ import {
 import type { Chart } from '../../core/ziwei'
 import {
   fetchApiConfig, fetchWallet, getValidToken, loadAuthSession, redeemCode,
-  sendEmailOtp, signOutAuth, startGoogleLogin, streamCarbonChat, testTopup, verifyEmailOtp,
+  sendWhatsAppOtp, signOutAuth, streamCarbonChat, testTopup, verifyWhatsAppOtp,
   type ApiConfig, type AuthSession,
 } from '../../state/aiClient'
 import { useLang, useT } from '../../state/lang'
@@ -92,9 +93,12 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
   const [session, setSession] = useState<AuthSession | null>(() => loadAuthSession())
   const [wallet, setWallet] = useState<WalletState | null>(null)
   const [showWallet, setShowWallet] = useState(justPaid)
-  const [emailInput, setEmailInput] = useState('')
+  const [dialCode, setDialCode] = useState('+60')
+  const [phoneInput, setPhoneInput] = useState('')
+  const [sentPhone, setSentPhone] = useState('')
   const [otpInput, setOtpInput] = useState('')
   const [otpSent, setOtpSent] = useState(false)
+  const [cooldownSec, setCooldownSec] = useState(0)
   const [authBusy, setAuthBusy] = useState(false)
   const [voucherCode, setVoucherCode] = useState('')
   const [walletMsg, setWalletMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(() =>
@@ -159,6 +163,12 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
   }, [justPaid])
 
   useEffect(() => {
+    if (cooldownSec <= 0) return
+    const tId = window.setTimeout(() => setCooldownSec((s) => Math.max(0, s - 1)), 1000)
+    return () => clearTimeout(tId)
+  }, [cooldownSec])
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages.length, thinking])
 
@@ -188,14 +198,21 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
     ],
   )
 
-  const handleSendOtp = async () => {
-    if (!config || !emailInput.trim()) return
+  const handleSendWhatsAppOtp = async () => {
+    if (!config || cooldownSec > 0) return
+    const norm = normalizePhoneE164(dialCode, phoneInput)
+    if (!norm.ok) {
+      setWalletMsg({ kind: 'err', text: norm.error })
+      return
+    }
     setAuthBusy(true)
     setWalletMsg(null)
     try {
-      await sendEmailOtp(config.supabaseUrl, config.supabaseAnonKey, emailInput)
+      await sendWhatsAppOtp(config.supabaseUrl, config.supabaseAnonKey, norm.phone)
+      setSentPhone(norm.phone)
       setOtpSent(true)
-      setWalletMsg({ kind: 'ok', text: '登录邮件已发送！请去邮箱点击登录链接（若邮件内含 6 位验证码也可在下方输入）。' })
+      setCooldownSec(60)
+      setWalletMsg({ kind: 'ok', text: `6 位验证码已发送至 WhatsApp（${norm.phone}），请查收并填入。` })
     } catch (e) {
       setWalletMsg({ kind: 'err', text: e instanceof Error ? e.message : '发送失败' })
     } finally {
@@ -203,15 +220,25 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
     }
   }
 
-  const handleVerifyOtp = async () => {
-    if (!config || !emailInput.trim() || !otpInput.trim()) return
+  const handleVerifyWhatsAppOtp = async () => {
+    if (!config || !otpInput.trim()) return
+    const targetPhone = sentPhone || (() => {
+      const r = normalizePhoneE164(dialCode, phoneInput)
+      return r.ok ? r.phone : ''
+    })()
+    if (!targetPhone) {
+      setWalletMsg({ kind: 'err', text: '请先输入有效的手机号码并获取验证码' })
+      return
+    }
     setAuthBusy(true)
     setWalletMsg(null)
     try {
-      const s = await verifyEmailOtp(config.supabaseUrl, config.supabaseAnonKey, emailInput, otpInput)
+      const s = await verifyWhatsAppOtp(config.supabaseUrl, config.supabaseAnonKey, targetPhone, otpInput)
       setSession(s)
       setOtpSent(false)
+      setSentPhone('')
       setOtpInput('')
+      setCooldownSec(0)
       await refreshWallet(config, s)
       setWalletMsg({ kind: 'ok', text: '登录成功！' })
     } catch (e) {
@@ -376,7 +403,9 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
               Gemini 4 Carbon
             </span>
             <span className="text-[12px] text-[#4A6072]">
-              {session ? session.email || t('已登录') : t('免月费 · 每次提问 1 次')}
+              {session
+                ? formatAccountLabel(wallet?.phone || session.phone, wallet?.email || session.email) || t('已登录')
+                : t('免月费 · 每次提问 1 次')}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -422,53 +451,87 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
               </div>
             ) : !session ? (
               <div className="flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="font-bold text-[#003054]">{t('登录账号管理你的 30 天点数钱包')}</div>
-                    <div className="text-[12px] text-[#4A6072]">{t('更换手机或浏览器也能同步剩余次数；生辰盘面仍只保留在本机。')}</div>
+                <div>
+                  <div className="font-bold text-[#003054]">💬 {t('WhatsApp 手机号码快速登录')}</div>
+                  <div className="text-[12px] text-[#4A6072]">
+                    {t('更换手机或电脑也能同步 30 天剩余次数；生辰盘面仍只保留在本机。')}
                   </div>
-                  {config.googleAuthEnabled && (
-                    <button type="button" onClick={() => startGoogleLogin(config.supabaseUrl)} className={primaryBtnCls + ' px-3.5 py-1.5 text-[13px]'}>
-                      🔑 {t('Google 一键登录')}
-                    </button>
-                  )}
                 </div>
-                <div className={config.googleAuthEnabled ? 'border-t border-[#003054]/15 pt-2.5' : ''}>
-                  <div className="mb-1 text-[12px] font-bold text-[#003054]">
-                    {t(config.googleAuthEnabled ? '或使用邮箱免密登录（支持一键登录链接或 6 位验证码）' : '使用邮箱免密登录（支持一键登录链接或 6 位验证码）')}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    aria-label={t('国家或地区区号')}
+                    className={inputCls + ' h-9 w-auto min-w-[140px]'}
+                    value={dialCode}
+                    disabled={otpSent}
+                    onChange={(e) => setDialCode(e.target.value)}
+                  >
+                    {PHONE_COUNTRIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {t(c.label)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    aria-label={t('WhatsApp 手机号码')}
+                    className={inputCls + ' h-9 flex-1 min-w-[160px]'}
+                    placeholder={PHONE_COUNTRIES.find((c) => c.code === dialCode)?.placeholder ?? '012-345 6789'}
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    disabled={authBusy || !phoneInput.trim() || cooldownSec > 0}
+                    onClick={handleSendWhatsAppOtp}
+                    className={primaryBtnCls + ' h-9 px-3.5 text-[12.5px]'}
+                  >
+                    {cooldownSec > 0
+                      ? `${t('重新发送')} (${cooldownSec}s)`
+                      : t(otpSent ? '重新发送' : '获取 WhatsApp 验证码')}
+                  </button>
+                </div>
+                {otpSent && (
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
-                      type="email"
-                      className={inputCls + ' h-9 flex-1 min-w-[180px]'}
-                      placeholder={t('输入你的常用邮箱')}
-                      value={emailInput}
-                      onChange={(e) => setEmailInput(e.target.value)}
+                      inputMode="numeric"
+                      maxLength={6}
+                      className={inputCls + ' h-9 w-40 font-mono tracking-widest'}
+                      placeholder={t('6 位数字验证码')}
+                      value={otpInput}
+                      onChange={(e) => setOtpInput(e.target.value)}
                     />
-                    <button type="button" disabled={authBusy || !emailInput.trim()} onClick={handleSendOtp} className={primaryBtnCls + ' h-9 px-3.5 text-[12.5px]'}>
-                      {t(otpSent ? '重新发送' : '发送登录邮件')}
+                    <button
+                      type="button"
+                      disabled={authBusy || !otpInput.trim()}
+                      onClick={handleVerifyWhatsAppOtp}
+                      className={primaryBtnCls + ' h-9 px-4 text-[13px]'}
+                    >
+                      {t('确认登录')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOtpSent(false)
+                        setSentPhone('')
+                        setOtpInput('')
+                        setCooldownSec(0)
+                        setWalletMsg(null)
+                      }}
+                      className="text-[12px] text-[#4A6072] underline hover:text-[#003054]"
+                    >
+                      {t('改填其他号码')}
                     </button>
                   </div>
-                  {otpSent && (
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <input
-                        className={inputCls + ' h-9 w-40 font-mono tracking-widest'}
-                        placeholder={t('6 位数字验证码')}
-                        value={otpInput}
-                        onChange={(e) => setOtpInput(e.target.value)}
-                      />
-                      <button type="button" disabled={authBusy || !otpInput.trim()} onClick={handleVerifyOtp} className={primaryBtnCls + ' h-9 px-4 text-[13px]'}>
-                        {t('确认登录')}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                )}
               </div>
             ) : (
               <div className="flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <span className="font-bold text-[#003054]">{session.email}</span>
+                    <span className="font-bold text-[#003054]">
+                      📱 {formatAccountLabel(wallet?.phone || session.phone, wallet?.email || session.email) || t('已登录')}
+                    </span>
                     <span className="ml-2 text-[12px] text-[#4A6072]">
                       {t('当前总剩余')} <b className="text-[#A85600]">{wallet?.balance ?? 0}</b> {t('次')}
                     </span>

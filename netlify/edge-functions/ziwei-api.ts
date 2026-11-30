@@ -57,6 +57,7 @@ interface ChatTurn {
 
 interface SupaUser {
   id: string
+  phone?: string
   email?: string
 }
 
@@ -104,7 +105,7 @@ const verifySupabaseUser = async (req: Request, supabaseUrl: string, anonKey: st
   })
   if (!res.ok) return null
   const user = (await res.json()) as Partial<SupaUser>
-  return user.id ? { id: user.id, email: user.email } : null
+  return user.id ? { id: user.id, phone: user.phone, email: user.email } : null
 }
 
 const callRpc = async <T>(
@@ -364,7 +365,7 @@ export default async (request: Request): Promise<Response> => {
     const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {
       p_user_id: user.id,
     })
-    return json({ userId: user.id, email: user.email ?? '', ...wallet })
+    return json({ userId: user.id, phone: user.phone ?? '', email: user.email ?? '', ...wallet })
   }
 
   if (request.method === 'POST' && path === '/api/ziwei/redeem') {
@@ -380,7 +381,7 @@ export default async (request: Request): Promise<Response> => {
     return json({
       message: res.message,
       creditsAdded: res.credits_added ?? 0,
-      wallet: { userId: user.id, email: user.email ?? '', ...wallet },
+      wallet: { userId: user.id, phone: user.phone ?? '', email: user.email ?? '', ...wallet },
     })
   }
 
@@ -398,7 +399,7 @@ export default async (request: Request): Promise<Response> => {
     const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {
       p_user_id: user.id,
     })
-    return json({ wallet: { userId: user.id, email: user.email ?? '', ...wallet } })
+    return json({ wallet: { userId: user.id, phone: user.phone ?? '', email: user.email ?? '', ...wallet } })
   }
 
   if (request.method === 'POST' && path === '/api/ziwei/chat') {

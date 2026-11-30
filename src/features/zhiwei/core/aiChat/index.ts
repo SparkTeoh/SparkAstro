@@ -81,9 +81,76 @@ export interface CreditGrant {
 
 export interface WalletState {
   userId?: string
+  phone?: string
   email: string
   balance: number
   grants: CreditGrant[]
+}
+
+export interface PhoneCountry {
+  code: string
+  label: string
+  placeholder: string
+}
+
+export const PHONE_COUNTRIES: PhoneCountry[] = [
+  { code: '+60', label: '🇲🇾 马来西亚 +60', placeholder: '012-345 6789' },
+  { code: '+65', label: '🇸🇬 新加坡 +65', placeholder: '9123 4567' },
+  { code: '+886', label: '🇹🇼 台湾 +886', placeholder: '0912 345 678' },
+  { code: '+852', label: '🇭🇰 香港 +852', placeholder: '9123 4567' },
+  { code: '+86', label: '🇨🇳 中国大陆 +86', placeholder: '138 0013 8000' },
+  { code: '+62', label: '🇮🇩 印尼 +62', placeholder: '0812 3456 789' },
+  { code: '+61', label: '🇦🇺 澳洲 +61', placeholder: '0412 345 678' },
+  { code: '+44', label: '🇬🇧 英国 +44', placeholder: '07700 900123' },
+  { code: '+1', label: '🇺🇸 美加 +1', placeholder: '415 555 0123' },
+  { code: 'custom', label: '🌐 其他地区（含 + 区号）', placeholder: '+819012345678' },
+]
+
+/** 将用户输入的手机号规范化为 Supabase / Twilio 所需的 E.164 国际格式（如 +60123456789） */
+export const normalizePhoneE164 = (
+  dialCode: string,
+  rawInput: string,
+): { ok: true; phone: string } | { ok: false; error: string } => {
+  const cleaned = rawInput.trim().replace(/[\s\-().]/g, '')
+  if (!cleaned) return { ok: false, error: '请输入你的 WhatsApp 手机号码' }
+
+  if (dialCode === 'custom' || cleaned.startsWith('+')) {
+    const withPlus = cleaned.startsWith('+') ? cleaned : `+${cleaned}`
+    const normalized = withPlus.replace(/^\+600+(\d{8,10})$/, '+60$1')
+    if (!/^\+[1-9]\d{7,14}$/.test(normalized)) {
+      return { ok: false, error: '请输入含国际区号的完整号码（例如 +60123456789）' }
+    }
+    return { ok: true, phone: normalized }
+  }
+
+  if (!/^\d+$/.test(cleaned)) {
+    return { ok: false, error: '手机号码请只输入数字' }
+  }
+
+  let local = cleaned.replace(/^0+/, '')
+  const cc = dialCode.slice(1)
+  if (local.startsWith(cc) && local.length - cc.length >= 8) {
+    local = local.slice(cc.length).replace(/^0+/, '')
+  }
+
+  if (dialCode === '+60' && (local.length < 8 || local.length > 10)) {
+    return { ok: false, error: '马来西亚号码通常为 9～10 位（例如 012-3456789）' }
+  }
+  if (dialCode === '+65' && local.length !== 8) {
+    return { ok: false, error: '新加坡号码为 8 位数字（例如 91234567）' }
+  }
+
+  const full = `${dialCode}${local}`
+  if (!/^\+[1-9]\d{7,14}$/.test(full)) {
+    return { ok: false, error: '手机号码位数有误，请检查后重试' }
+  }
+  return { ok: true, phone: full }
+}
+
+export const formatAccountLabel = (phone?: string, email?: string): string => {
+  const p = (phone ?? '').trim()
+  if (p) return p.startsWith('+') ? p : `+${p}`
+  return (email ?? '').trim()
 }
 
 /** 为 Stripe Payment Link 追加登录用户的 client_reference_id 与预填邮箱，确保回调精准到账 */
