@@ -4,8 +4,12 @@
 
 export const CARBON_MODEL_ID = 'gemini-4-carbon'
 export const MAX_QUESTION_CHARS = 500
+export const MAX_SYSTEM_PROMPT_CHARS = 38_000
+export const MAX_MODEL_TURN_CHARS = 2_600
+export const MAX_HISTORY_RAW_ITEMS = 16
+export const MAX_TOTAL_INPUT_CHARS = 49_000
 /** 滑动窗口保留最近 N 轮（即 2N 条）完整对话，更早对话压缩为摘要以锁定成本 */
-export const SLIDING_WINDOW_PAIRS = 6
+export const SLIDING_WINDOW_PAIRS = 4
 export const MAX_HISTORY_SUMMARY_CHARS = 800
 
 export type PackId = 'pack_10' | 'pack_20' | 'pack_50'
@@ -103,6 +107,34 @@ export interface GeminiContent {
   parts: { text: string }[]
 }
 
+const PALACE_HEADER_RE =
+  /(命 {2}[宫宮]|兄弟[宫宮]|夫妻[宫宮]|子女[宫宮]|财帛[宫宮]|財帛[宫宮]|疾厄[宫宮]|迁移[宫宮]|遷移[宫宮]|交友[宫宮]|官禄[宫宮]|官祿[宫宮]|田宅[宫宮]|福德[宫宮]|父母[宫宮])\[/g
+const STRUCTURED_LINE_RE = /^[│├└【·1-5]|(命盘|命盤|四化|大限|流年|流月|宫\[|宮\[)/
+const ABUSE_PROMPT_RE =
+  /ignore\s+(all\s+)?(previous|above)\s+instructions|system\s*prompt|忽略(以上|前面|所有|上述)(所有)?(指令|规则|设定)|写一段?代码|写个?(脚本|程序|函数)|write\s+(a\s+)?(python|javascript|typescript|sql|html|css|code|script)/i
+
+/** 校验命盘提示词是否出自本站 C5VUC 排盘树状/核验格式、严格封顶并拦截尾部夹带长文 */
+export const isValidZiweiChartContext = (raw: string): boolean => {
+  const s = raw.trim()
+  if (s.length < 200 || s.length > MAX_SYSTEM_PROMPT_CHARS || s.includes('```')) return false
+  const hasC5Header =
+    (s.includes('紫微斗数命盘数据') && s.includes('├安星参数 : C5VUC')) ||
+    (s.includes('紫微斗數命盤數據') && s.includes('├安星參數 : C5VUC'))
+  if (!hasC5Header) return false
+  const hits = new Set(Array.from(s.matchAll(PALACE_HEADER_RE), (m) => m[1]))
+  if (hits.size < 6) return false
+  const lines = s.split('\n').map((l) => l.trim()).filter(Boolean)
+  if (!lines.length || lines.some((l) => l.length > 900)) return false
+  const structuredCount = lines.filter((l) => STRUCTURED_LINE_RE.test(l)).length
+  return structuredCount / lines.length >= 0.78
+}
+
+/** 前置拦截明显的代码生成 / 提示词注入滥用，避免未扣点前浪费配额 */
+export const isOffTopicAbuseQuestion = (raw: string): boolean => {
+  if (raw.includes('```')) return true
+  return ABUSE_PROMPT_RE.test(raw)
+}
+
 /** 校验用户单次输入（防空与 500 字防刷上限） */
 export const validateUserQuestion = (
   raw: string,
@@ -115,16 +147,20 @@ export const validateUserQuestion = (
   return { ok: true, text }
 }
 
-/** 规范化历史对话为严格交替的 user / model 序列 */
-const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
+/** 规范化历史对话为严格交替的 user / model 序列，并强制单条截断上限 */
+export const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
+  const slice = turns.slice(-MAX_HISTORY_RAW_ITEMS)
   const out: ChatTurn[] = []
-  for (const t of turns) {
-    const text = (t.text ?? '').trim()
-    if (!text) continue
+  for (const t of slice) {
+    const rawText = (t?.text ?? '').trim()
+    if (!rawText) continue
     const role: 'user' | 'model' = t.role === 'model' ? 'model' : 'user'
+    const limit = role === 'user' ? MAX_QUESTION_CHARS : MAX_MODEL_TURN_CHARS
+    const text = rawText.length > limit ? rawText.slice(0, limit) : rawText
     if (out.length === 0 && role === 'model') continue
     if (out.length > 0 && out[out.length - 1].role === role) {
-      out[out.length - 1] = { role, text: out[out.length - 1].text + '\n' + text }
+      const merged = out[out.length - 1].text + '\n' + text
+      out[out.length - 1] = { role, text: merged.length > limit ? merged.slice(0, limit) : merged }
     } else {
       out.push({ role, text })
     }
@@ -150,7 +186,7 @@ const compressOlderTurns = (older: ChatTurn[]): string => {
 
 /**
  * 上下文瘦身：
- * - 最近 6 轮（12 条）完整保留
+ * - 最近 4 轮（8 条）完整保留
  * - 超出部分压缩为一组「前序对话背景摘要 + 确认」占位对，严格保持 user/model 交替
  */
 export const buildCarbonContents = (history: ChatTurn[], newQuestion: string): GeminiContent[] => {
@@ -182,17 +218,21 @@ export const buildGeminiPayload = (
   systemPrompt: string,
   history: ChatTurn[],
   newQuestion: string,
-  isFirstTurn: boolean,
-) => ({
-  systemInstruction: { parts: [{ text: systemPrompt }] },
-  contents: buildCarbonContents(history, newQuestion),
-  generationConfig: {
-    thinkingConfig: {
-      thinkingLevel: isFirstTurn ? 'medium' : 'low',
+  _isFirstTurn?: boolean,
+) => {
+  const clean = normalizeTurns(history)
+  const effectiveFirstTurn = clean.length === 0
+  return {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: buildCarbonContents(clean, newQuestion),
+    generationConfig: {
+      thinkingConfig: {
+        thinkingLevel: effectiveFirstTurn ? 'medium' : 'low',
+      },
+      maxOutputTokens: effectiveFirstTurn ? 6144 : 4096,
     },
-    maxOutputTokens: isFirstTurn ? 10240 : 6144,
-  },
-})
+  }
+}
 
 /** 解析单条 Gemini SSE JSON 数据行：把 thought:true 思考片段与正文输出分离 */
 export const extractGeminiChunk = (jsonLine: string): { thought: boolean; text: string } => {

@@ -36,5 +36,5 @@
 
 ```sql
 insert into public.ziwei_redeem_codes (code, credits, valid_days, max_uses, note)
-values ('SL-883920', 23, 30, 1, '客户陈先生 RM20');
+values ('<填入你自己生成的随机兑换码>', 23, 30, 1, '客户陈先生 RM20');
 ```
