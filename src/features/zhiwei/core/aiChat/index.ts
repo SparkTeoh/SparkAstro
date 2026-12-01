@@ -323,3 +323,90 @@ export const extractGeminiChunk = (jsonLine: string): { thought: boolean; text: 
     return { thought: false, text: '' }
   }
 }
+
+const constantTimeEqual = (a: string, b: string): boolean => {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+const decodeWebhookSecret = (secret: string): Uint8Array<ArrayBuffer> | null => {
+  const b64 = secret.trim().replace(/^v\d+,/, '').replace(/^whsec_/, '')
+  if (!b64) return null
+  try {
+    const raw = atob(b64)
+    const bytes = new Uint8Array(new ArrayBuffer(raw.length))
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes.length > 0 ? bytes : null
+  } catch {
+    return null
+  }
+}
+
+/** 校验 Supabase Send SMS Hook 的 Standard Webhooks HMAC-SHA256 签名 */
+export const verifyStandardWebhookSignature = async (
+  rawBody: string,
+  headers: { webhookId: string; webhookTimestamp: string; webhookSignature: string },
+  configuredSecret: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> => {
+  const webhookId = headers.webhookId.trim()
+  const webhookTimestamp = headers.webhookTimestamp.trim()
+  const sigHeader = headers.webhookSignature.trim()
+  if (!webhookId || !webhookTimestamp || !sigHeader) return false
+
+  const tsNum = Number(webhookTimestamp)
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300) return false
+
+  const candidates = Array.from(sigHeader.matchAll(/v1,([A-Za-z0-9+/=]+)/g), (m) => m[1])
+  if (candidates.length === 0) return false
+
+  const signedBytes = new TextEncoder().encode(`${webhookId}.${webhookTimestamp}.${rawBody}`)
+  const secrets = configuredSecret.split('|').map((s) => s.trim()).filter(Boolean)
+
+  for (const sec of secrets) {
+    const keyBytes = decodeWebhookSecret(sec)
+    if (!keyBytes) continue
+    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, signedBytes))
+    let bin = ''
+    for (const b of mac) bin += String.fromCharCode(b)
+    const expectedB64 = btoa(bin)
+    if (candidates.some((sig) => constantTimeEqual(sig, expectedB64))) return true
+  }
+  return false
+}
+
+/** 组装 Twilio Messages.json 的 WhatsApp 参数（不传 Channel 参数，避免 20422 报错） */
+export const buildTwilioWhatsAppParams = (opts: {
+  toPhone: string
+  sender: string
+  otp: string
+  contentSid?: string
+}): URLSearchParams => {
+  const params = new URLSearchParams()
+  const cleanTo = opts.toPhone.replace(/^whatsapp:/i, '').trim().replace(/[\s-]/g, '')
+  const e164To = cleanTo.startsWith('+') ? cleanTo : `+${cleanTo}`
+  params.set('To', `whatsapp:${e164To}`)
+
+  const trimmedSender = opts.sender.trim()
+  if (/^MG[0-9a-f]{32}$/i.test(trimmedSender)) {
+    params.set('MessagingServiceSid', trimmedSender)
+  } else {
+    const cleanFrom = trimmedSender.replace(/^whatsapp:/i, '').trim().replace(/[\s-]/g, '')
+    const e164From = cleanFrom.startsWith('+') ? cleanFrom : `+${cleanFrom}`
+    params.set('From', `whatsapp:${e164From}`)
+  }
+
+  const contentSid = (opts.contentSid ?? '').trim()
+  if (contentSid) {
+    params.set('ContentSid', contentSid)
+    params.set('ContentVariables', JSON.stringify({ '1': opts.otp }))
+  } else {
+    params.set('Body', `Your verification code is ${opts.otp}`)
+  }
+  return params
+}

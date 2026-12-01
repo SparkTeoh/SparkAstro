@@ -74,6 +74,11 @@ interface RuntimeConfig {
   stripeLink10: string
   stripeLink20: string
   stripeLink50: string
+  sendSmsHookSecret: string
+  twilioAccountSid: string
+  twilioAuthToken: string
+  twilioWhatsappFrom: string
+  twilioContentSid: string
 }
 
 const json = (data: unknown, status = 200) =>
@@ -95,6 +100,11 @@ const env = (): RuntimeConfig => ({
   stripeLink10: Deno.env.get('STRIPE_LINK_PACK_10') ?? '',
   stripeLink20: Deno.env.get('STRIPE_LINK_PACK_20') ?? '',
   stripeLink50: Deno.env.get('STRIPE_LINK_PACK_50') ?? '',
+  sendSmsHookSecret: (Deno.env.get('SEND_SMS_HOOK_SECRET') ?? '').trim(),
+  twilioAccountSid: (Deno.env.get('TWILIO_ACCOUNT_SID') ?? '').trim(),
+  twilioAuthToken: (Deno.env.get('TWILIO_AUTH_TOKEN') ?? '').trim(),
+  twilioWhatsappFrom: (Deno.env.get('TWILIO_WHATSAPP_FROM') ?? '').trim(),
+  twilioContentSid: (Deno.env.get('TWILIO_CONTENT_SID') ?? '').trim(),
 })
 
 const verifySupabaseUser = async (req: Request, supabaseUrl: string, anonKey: string): Promise<SupaUser | null> => {
@@ -169,6 +179,82 @@ const verifyStripeSignature = async (rawBody: string, sigHeader: string, secret:
     .join('')
 
   return v1Sigs.some((sig) => constantTimeEqual(sig, expected))
+}
+
+const decodeWebhookSecret = (secret: string): Uint8Array<ArrayBuffer> | null => {
+  const b64 = secret.trim().replace(/^v\d+,/, '').replace(/^whsec_/, '')
+  if (!b64) return null
+  try {
+    const raw = atob(b64)
+    const bytes = new Uint8Array(new ArrayBuffer(raw.length))
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes.length > 0 ? bytes : null
+  } catch {
+    return null
+  }
+}
+
+const verifyStandardWebhookSignature = async (
+  rawBody: string,
+  headers: Headers,
+  configuredSecret: string,
+): Promise<boolean> => {
+  const webhookId = (headers.get('webhook-id') ?? '').trim()
+  const webhookTimestamp = (headers.get('webhook-timestamp') ?? '').trim()
+  const sigHeader = (headers.get('webhook-signature') ?? '').trim()
+  if (!webhookId || !webhookTimestamp || !sigHeader) return false
+
+  const tsNum = Number(webhookTimestamp)
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300) return false
+
+  const candidates = Array.from(sigHeader.matchAll(/v1,([A-Za-z0-9+/=]+)/g), (m) => m[1])
+  if (candidates.length === 0) return false
+
+  const signedBytes = new TextEncoder().encode(`${webhookId}.${webhookTimestamp}.${rawBody}`)
+  const secrets = configuredSecret.split('|').map((s) => s.trim()).filter(Boolean)
+
+  for (const sec of secrets) {
+    const keyBytes = decodeWebhookSecret(sec)
+    if (!keyBytes) continue
+    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, signedBytes))
+    let bin = ''
+    for (const b of mac) bin += String.fromCharCode(b)
+    const expectedB64 = btoa(bin)
+    if (candidates.some((sig) => constantTimeEqual(sig, expectedB64))) return true
+  }
+  return false
+}
+
+const buildTwilioWhatsAppParams = (opts: {
+  toPhone: string
+  sender: string
+  otp: string
+  contentSid?: string
+}): URLSearchParams => {
+  const params = new URLSearchParams()
+  const cleanTo = opts.toPhone.replace(/^whatsapp:/i, '').trim().replace(/[\s-]/g, '')
+  const e164To = cleanTo.startsWith('+') ? cleanTo : `+${cleanTo}`
+  params.set('To', `whatsapp:${e164To}`)
+
+  const trimmedSender = opts.sender.trim()
+  if (/^MG[0-9a-f]{32}$/i.test(trimmedSender)) {
+    params.set('MessagingServiceSid', trimmedSender)
+  } else {
+    const cleanFrom = trimmedSender.replace(/^whatsapp:/i, '').trim().replace(/[\s-]/g, '')
+    const e164From = cleanFrom.startsWith('+') ? cleanFrom : `+${cleanFrom}`
+    params.set('From', `whatsapp:${e164From}`)
+  }
+
+  const contentSid = (opts.contentSid ?? '').trim()
+  if (contentSid) {
+    params.set('ContentSid', contentSid)
+    params.set('ContentVariables', JSON.stringify({ '1': opts.otp }))
+  } else {
+    params.set('Body', `Your verification code is ${opts.otp}`)
+  }
+  return params
 }
 
 const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
@@ -255,6 +341,13 @@ export default async (request: Request): Promise<Response> => {
     return json({
       configured: authConfigured,
       aiConfigured,
+      smsHookConfigured: Boolean(
+        cfg.sendSmsHookSecret &&
+          cfg.twilioAccountSid &&
+          cfg.twilioAuthToken &&
+          cfg.twilioWhatsappFrom &&
+          cfg.twilioContentSid,
+      ),
       googleAuthEnabled: cfg.enableGoogleAuth,
       supabaseUrl: cfg.supabaseUrl,
       supabaseAnonKey: cfg.supabaseAnonKey,
@@ -266,6 +359,84 @@ export default async (request: Request): Promise<Response> => {
         pack_50: cfg.stripeLink50,
       },
     })
+  }
+
+  if (request.method === 'POST' && path === '/api/ziwei/sms-hook') {
+    if (!cfg.sendSmsHookSecret || !cfg.twilioAccountSid || !cfg.twilioAuthToken || !cfg.twilioWhatsappFrom) {
+      return json({ error: { http_code: 503, message: 'WhatsApp 验证码网关环境变量尚未完整配置' } }, 503)
+    }
+
+    const rawBody = await request.text()
+    const validHookSig = await verifyStandardWebhookSignature(rawBody, request.headers, cfg.sendSmsHookSecret)
+    if (!validHookSig) {
+      return json({ error: { http_code: 401, message: 'Invalid webhook signature' } }, 401)
+    }
+
+    let payload: { user?: { id?: string; phone?: string }; sms?: { otp?: string; phone?: string } }
+    try {
+      payload = JSON.parse(rawBody) as { user?: { id?: string; phone?: string }; sms?: { otp?: string; phone?: string } }
+    } catch {
+      return json({ error: { http_code: 400, message: 'Malformed JSON body' } }, 200)
+    }
+
+    const rawPhone = String(payload.sms?.phone || payload.user?.phone || '')
+      .trim()
+      .replace(/[\s-]/g, '')
+    const e164Phone = rawPhone.startsWith('+') ? rawPhone : `+${rawPhone}`
+    const otp = String(payload.sms?.otp ?? '').trim()
+    if (!/^\+[1-9]\d{6,14}$/.test(e164Phone) || !/^\d{4,10}$/.test(otp)) {
+      return json({ error: { http_code: 400, message: '手机号或验证码格式无效' } }, 200)
+    }
+
+    const twilioParams = buildTwilioWhatsAppParams({
+      toPhone: e164Phone,
+      sender: cfg.twilioWhatsappFrom,
+      otp,
+      contentSid: cfg.twilioContentSid,
+    })
+
+    let twilioRes: Response
+    try {
+      twilioRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.twilioAccountSid)}/Messages.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${btoa(`${cfg.twilioAccountSid}:${cfg.twilioAuthToken}`)}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: twilioParams.toString(),
+        },
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'network_error'
+      console.error('[ziwei-sms-hook] Twilio fetch failed:', msg)
+      return json({ error: { http_code: 502, message: `连接 WhatsApp 发送通道失败：${msg}` } }, 200)
+    }
+
+    const twilioData = (await twilioRes.json().catch(() => ({}))) as {
+      sid?: string
+      status?: string
+      code?: number | string
+      message?: string
+      error_code?: number | string | null
+      error_message?: string | null
+    }
+
+    if (!twilioRes.ok || twilioData.status === 'failed' || twilioData.status === 'undelivered') {
+      console.error('[ziwei-sms-hook] Twilio error:', twilioRes.status, JSON.stringify(twilioData))
+      return json(
+        {
+          error: {
+            http_code: 422,
+            message: `WhatsApp 发送失败 (Twilio ${twilioData.code || twilioData.error_code || twilioRes.status}): ${twilioData.message || twilioData.error_message || '请检查 Twilio 配置'}`,
+          },
+        },
+        200,
+      )
+    }
+
+    return json({}, 200)
   }
 
   if (request.method === 'GET' && path === '/api/ziwei/keepalive') {
