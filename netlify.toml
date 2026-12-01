@@ -58,8 +58,13 @@
   status = 301
 
 [[redirects]]
-  from = "/ziwei"
-  to = "/zhiwei/"
+  from = "/zhiwei"
+  to = "/ziwei/"
+  status = 301
+
+[[redirects]]
+  from = "/zhiwei/*"
+  to = "/ziwei/"
   status = 301
 
 [[edge_functions]]
