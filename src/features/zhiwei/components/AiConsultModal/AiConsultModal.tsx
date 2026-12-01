@@ -110,6 +110,7 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
   const [followInput, setFollowInput] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [thinking, setThinking] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
   const [chatErr, setChatErr] = useState('')
   const abortRef = useRef<AbortController | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -171,6 +172,16 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages.length, thinking])
+
+  useEffect(() => {
+    if (!streaming || !thinking) {
+      setElapsedSec(0)
+      return
+    }
+    setElapsedSec(0)
+    const id = window.setInterval(() => setElapsedSec((s) => s + 1), 1000)
+    return () => clearInterval(id)
+  }, [streaming, thinking])
 
   // 当切换场景或命盘时重置未开始的输入错误提示；若已开启对话可通过左上「重新选场景」清空
   const systemPrompt = useMemo(
@@ -849,8 +860,12 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
                   ) : m.text ? (
                     <SimpleMarkdown content={m.text} />
                   ) : thinking ? (
-                    <div className="flex items-center gap-2 text-[12.5px] font-medium text-[#A85600]">
-                      <span>🧠 {t('Gemini 4 Carbon 正在深度推演星盘四化与叠宫，请稍候…')}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] font-medium text-[#A85600]">
+                      <span>🧠 {t('Gemini 4 Carbon 正在推演星盘四化与叠宫，请稍候…')}</span>
+                      <span className="font-mono text-[11.5px] text-[#4A6072]">
+                        {elapsedSec > 0 ? `${elapsedSec}s · ` : ''}
+                        {t('未出字前停止不扣点')}
+                      </span>
                     </div>
                   ) : null}
                 </div>
@@ -905,6 +920,16 @@ export function AiConsultModal({ birth, chart, overlap, initialScene = 'life', j
                     abortRef.current?.abort()
                     setStreaming(false)
                     setThinking(false)
+                    setMessages((cur) => {
+                      const last = cur[cur.length - 1]
+                      if (last && last.role === 'model' && !last.text) return cur.slice(0, -2)
+                      return cur
+                    })
+                    if (config && session) {
+                      window.setTimeout(() => {
+                        void refreshWallet(config, session)
+                      }, 900)
+                    }
                   }}
                   className={btnCls + ' h-[54px] px-4 text-[#C62828]'}
                 >

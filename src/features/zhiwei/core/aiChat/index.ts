@@ -280,7 +280,7 @@ export const buildCarbonContents = (history: ChatTurn[], newQuestion: string): G
   return contents
 }
 
-/** 组装 Gemini 4 Carbon REST 请求体（初批用 medium，追问用 low；严禁传入 thinkingBudget 或 minimal） */
+/** 组装 Gemini 4 Carbon REST 请求体（统一低延迟 low 档位，充足 token 上限防止长命盘半途截断） */
 export const buildGeminiPayload = (
   systemPrompt: string,
   history: ChatTurn[],
@@ -294,11 +294,39 @@ export const buildGeminiPayload = (
     contents: buildCarbonContents(clean, newQuestion),
     generationConfig: {
       thinkingConfig: {
-        thinkingLevel: effectiveFirstTurn ? 'medium' : 'low',
+        thinkingLevel: 'low',
+        includeThoughts: true,
       },
-      maxOutputTokens: effectiveFirstTurn ? 6144 : 4096,
+      maxOutputTokens: effectiveFirstTurn ? 12288 : 6144,
     },
   }
+}
+
+/** 逐行提取 SSE data JSON 负载，兼容 Google API 的 \\r\\n\\r\\n (CRLF) 与分块半行拆分 */
+export const drainSseDataPayloads = (
+  buf: string,
+  flush = false,
+): { payloads: string[]; rest: string } => {
+  const payloads: string[] = []
+  let rest = buf
+  let nlIdx: number
+  while ((nlIdx = rest.indexOf('\n')) !== -1) {
+    const line = rest.slice(0, nlIdx).replace(/\r$/, '').trim()
+    rest = rest.slice(nlIdx + 1)
+    if (line.startsWith('data:')) {
+      const p = line.slice(5).trim()
+      if (p && p !== '[DONE]') payloads.push(p)
+    }
+  }
+  if (flush && rest.trim()) {
+    const line = rest.replace(/\r$/, '').trim()
+    rest = ''
+    if (line.startsWith('data:')) {
+      const p = line.slice(5).trim()
+      if (p && p !== '[DONE]') payloads.push(p)
+    }
+  }
+  return { payloads, rest }
 }
 
 /** 解析单条 Gemini SSE JSON 数据行：把 thought:true 思考片段与正文输出分离 */

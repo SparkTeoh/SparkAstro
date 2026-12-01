@@ -311,68 +311,77 @@ export const streamCarbonChat = async ({
   onError,
   signal,
 }: StreamChatParams): Promise<void> => {
-  const res = await fetch('/api/ziwei/chat', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ systemPrompt, history, userMessage, isFirstTurn }),
-    signal,
-  })
+  try {
+    const res = await fetch('/api/ziwei/chat', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ systemPrompt, history, userMessage, isFirstTurn }),
+      signal,
+    })
 
-  if (!res.ok || !res.body) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string; refunded?: boolean }
-    onError(err.error || `请求失败 (${res.status})`, Boolean(err.refunded))
-    return
-  }
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
-  let finished = false
-
-  const handleBlock = (block: string) => {
-    const trimmed = block.trim()
-    if (!trimmed || trimmed.startsWith(':')) return
-    let eventName = 'message'
-    const dataLines: string[] = []
-    for (const line of trimmed.split('\n')) {
-      if (line.startsWith('event:')) eventName = line.slice(6).trim()
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    if (!res.ok || !res.body) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string; refunded?: boolean }
+      onError(err.error || `请求失败 (${res.status})`, Boolean(err.refunded))
+      return
     }
-    if (!dataLines.length) return
-    const rawData = dataLines.join('\n')
-    try {
-      const parsed = JSON.parse(rawData) as {
-        text?: string
-        error?: string
-        refunded?: boolean
-        remainingBalance?: number
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    let finished = false
+
+    const handleBlock = (block: string) => {
+      const trimmed = block.trim()
+      if (!trimmed || trimmed.startsWith(':')) return
+      let eventName = 'message'
+      const dataLines: string[] = []
+      for (const line of trimmed.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
       }
-      if (eventName === 'meta') onMeta?.({ remainingBalance: parsed.remainingBalance })
-      else if (eventName === 'thinking') onThinking?.()
-      else if (eventName === 'delta' && parsed.text) onDelta(parsed.text)
-      else if (eventName === 'error') {
-        finished = true
-        onError(parsed.error || 'AI 生成中断，已退回本次点数', Boolean(parsed.refunded))
-      } else if (eventName === 'done') {
-        finished = true
-        onDone?.({ remainingBalance: parsed.remainingBalance })
+      if (!dataLines.length) return
+      const rawData = dataLines.join('\n')
+      try {
+        const parsed = JSON.parse(rawData) as {
+          text?: string
+          error?: string
+          refunded?: boolean
+          remainingBalance?: number
+        }
+        if (eventName === 'meta') onMeta?.({ remainingBalance: parsed.remainingBalance })
+        else if (eventName === 'thinking') onThinking?.()
+        else if (eventName === 'delta' && parsed.text) onDelta(parsed.text)
+        else if (eventName === 'error') {
+          finished = true
+          onError(parsed.error || 'AI 生成中断，已退回本次点数', Boolean(parsed.refunded))
+        } else if (eventName === 'done') {
+          finished = true
+          onDone?.({ remainingBalance: parsed.remainingBalance })
+        }
+      } catch {
+        /* ignore malformed SSE packet */
       }
-    } catch {
-      /* ignore malformed SSE packet */
     }
-  }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let idx: number
-    while ((idx = buf.indexOf('\n\n')) !== -1) {
-      const block = buf.slice(0, idx)
-      buf = buf.slice(idx + 2)
-      handleBlock(block)
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+      let idx: number
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const block = buf.slice(0, idx)
+        buf = buf.slice(idx + 2)
+        handleBlock(block)
+      }
     }
+    buf = (buf + decoder.decode()).replace(/\r\n/g, '\n')
+    if (buf.trim()) handleBlock(buf)
+    if (!finished) onDone?.({})
+  } catch (err) {
+    if (signal?.aborted) {
+      onDone?.({})
+      return
+    }
+    onError(err instanceof Error ? err.message : '网络连接中断，请重试', false)
   }
-  if (buf.trim()) handleBlock(buf)
-  if (!finished) onDone?.({})
 }

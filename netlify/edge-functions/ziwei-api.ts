@@ -330,6 +330,32 @@ const extractGeminiChunk = (jsonLine: string): { thought: boolean; text: string 
   }
 }
 
+const drainSseDataPayloads = (
+  buf: string,
+  flush = false,
+): { payloads: string[]; rest: string } => {
+  const payloads: string[] = []
+  let rest = buf
+  let nlIdx: number
+  while ((nlIdx = rest.indexOf('\n')) !== -1) {
+    const line = rest.slice(0, nlIdx).replace(/\r$/, '').trim()
+    rest = rest.slice(nlIdx + 1)
+    if (line.startsWith('data:')) {
+      const p = line.slice(5).trim()
+      if (p && p !== '[DONE]') payloads.push(p)
+    }
+  }
+  if (flush && rest.trim()) {
+    const line = rest.replace(/\r$/, '').trim()
+    rest = ''
+    if (line.startsWith('data:')) {
+      const p = line.slice(5).trim()
+      if (p && p !== '[DONE]') payloads.push(p)
+    }
+  }
+  return { payloads, rest }
+}
+
 export default async (request: Request): Promise<Response> => {
   const url = new URL(request.url)
   const path = url.pathname
@@ -626,20 +652,34 @@ export default async (request: Request): Promise<Response> => {
     const sseLine = (event: string, payload: unknown) =>
       encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
 
+    let emittedChars = 0
+    let refunded = false
+    let keepaliveTimer: number | undefined
+    let firstCharTimer: number | undefined
+    const upstreamAbort = new AbortController()
+
+    const refundCreditOnce = async (): Promise<boolean> => {
+      if (refunded) return true
+      refunded = true
+      try {
+        await callRpc(cfg, 'ziwei_refund_credit', {
+          p_grant_id: grantId,
+          p_user_id: user.id,
+        })
+        return true
+      } catch {
+        return false
+      }
+    }
+
     const stream = new ReadableStream({
       async start(controller) {
-        let emittedChars = 0
-        let keepaliveTimer: number | undefined
-
         const refundAndFail = async (msg: string) => {
+          const ok = await refundCreditOnce()
           try {
-            await callRpc(cfg, 'ziwei_refund_credit', {
-              p_grant_id: grantId,
-              p_user_id: user.id,
-            })
-            controller.enqueue(sseLine('error', { error: msg, refunded: true }))
+            controller.enqueue(sseLine('error', { error: msg, refunded: ok }))
           } catch {
-            controller.enqueue(sseLine('error', { error: msg, refunded: false }))
+            /* stream closed */
           }
         }
 
@@ -653,12 +693,16 @@ export default async (request: Request): Promise<Response> => {
             }
           }, 4000) as unknown as number
 
+          firstCharTimer = setTimeout(() => {
+            if (emittedChars === 0) upstreamAbort.abort('first_char_timeout')
+          }, 45_000) as unknown as number
+
           const geminiPayload = {
             systemInstruction: { parts: [{ text: lockedSystemInstruction }] },
             contents,
             generationConfig: {
-              thinkingConfig: { thinkingLevel: isFirstTurn ? 'medium' : 'low' },
-              maxOutputTokens: isFirstTurn ? 6144 : 4096,
+              thinkingConfig: { thinkingLevel: 'low', includeThoughts: true },
+              maxOutputTokens: isFirstTurn ? 12288 : 6144,
             },
           }
 
@@ -671,6 +715,7 @@ export default async (request: Request): Promise<Response> => {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify(geminiPayload),
+              signal: upstreamAbort.signal,
             },
           )
 
@@ -684,19 +729,18 @@ export default async (request: Request): Promise<Response> => {
           const decoder = new TextDecoder()
           let buf = ''
 
-          const processEventBlock = (block: string) => {
-            const dataLines = block
-              .split('\n')
-              .filter((l) => l.startsWith('data:'))
-              .map((l) => l.slice(5).trim())
-            if (!dataLines.length) return
-            const joined = dataLines.join('\n')
-            if (joined === '[DONE]') return
-            const { thought, text } = extractGeminiChunk(joined)
-            if (thought && !text) controller.enqueue(sseLine('thinking', {}))
-            if (text) {
-              emittedChars += text.length
-              controller.enqueue(sseLine('delta', { text }))
+          const handlePayloads = (payloads: string[]) => {
+            for (const payload of payloads) {
+              const { thought, text } = extractGeminiChunk(payload)
+              if (thought && !text) controller.enqueue(sseLine('thinking', {}))
+              if (text) {
+                if (emittedChars === 0 && firstCharTimer !== undefined) {
+                  clearTimeout(firstCharTimer)
+                  firstCharTimer = undefined
+                }
+                emittedChars += text.length
+                controller.enqueue(sseLine('delta', { text }))
+              }
             }
           }
 
@@ -704,14 +748,13 @@ export default async (request: Request): Promise<Response> => {
             const { done, value } = await reader.read()
             if (done) break
             buf += decoder.decode(value, { stream: true })
-            let idx: number
-            while ((idx = buf.indexOf('\n\n')) !== -1) {
-              const block = buf.slice(0, idx)
-              buf = buf.slice(idx + 2)
-              if (block.trim()) processEventBlock(block)
-            }
+            const drained = drainSseDataPayloads(buf, false)
+            buf = drained.rest
+            handlePayloads(drained.payloads)
           }
-          if (buf.trim()) processEventBlock(buf)
+          buf += decoder.decode()
+          const flushed = drainSseDataPayloads(buf, true)
+          handlePayloads(flushed.payloads)
 
           if (emittedChars === 0) {
             await refundAndFail('模型未生成有效内容，请稍后重试')
@@ -720,16 +763,38 @@ export default async (request: Request): Promise<Response> => {
 
           controller.enqueue(sseLine('done', { remainingBalance: remainingAfterConsume }))
         } catch (err) {
-          const msg = err instanceof Error ? err.message : '连接中断，请重试'
-          if (emittedChars === 0) await refundAndFail(msg)
-          else controller.enqueue(sseLine('error', { error: msg, refunded: false }))
+          if (upstreamAbort.signal.reason === 'client_cancel') return
+          const msg =
+            upstreamAbort.signal.reason === 'first_char_timeout'
+              ? 'AI 响应超时，本次点数已自动退回，请重试'
+              : err instanceof Error
+                ? err.message
+                : '连接中断，请重试'
+          if (emittedChars === 0) {
+            await refundAndFail(msg)
+          } else {
+            try {
+              controller.enqueue(sseLine('error', { error: msg, refunded: false }))
+            } catch {
+              /* stream closed */
+            }
+          }
         } finally {
           if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer)
+          if (firstCharTimer !== undefined) clearTimeout(firstCharTimer)
           try {
             controller.close()
           } catch {
             /* ignore */
           }
+        }
+      },
+      async cancel() {
+        upstreamAbort.abort('client_cancel')
+        if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer)
+        if (firstCharTimer !== undefined) clearTimeout(firstCharTimer)
+        if (emittedChars === 0) {
+          await refundCreditOnce()
         }
       },
     })
