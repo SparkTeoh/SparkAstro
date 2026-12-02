@@ -11,6 +11,9 @@ const MAX_HISTORY_RAW_ITEMS = 16
 const MAX_TOTAL_INPUT_CHARS = 49_000
 const SLIDING_WINDOW_PAIRS = 4
 const MAX_HISTORY_SUMMARY_CHARS = 800
+const STREAM_SLICE_MS = 40_000
+const MAX_CONTINUE_HOPS = 3
+const MAX_PARTIAL_ASSISTANT_CHARS = 24_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const PALACE_HEADER_RE =
@@ -255,6 +258,110 @@ const buildTwilioWhatsAppParams = (opts: {
     params.set('Body', `Your verification code is ${opts.otp}`)
   }
   return params
+}
+
+interface ResumeTokenClaims {
+  uid: string
+  exp: number
+  hop: number
+  promptHash: string
+}
+
+const toUtf8ArrayBuffer = (text: string): Uint8Array<ArrayBuffer> => {
+  const encoded = new TextEncoder().encode(text)
+  const copy = new Uint8Array(new ArrayBuffer(encoded.length))
+  copy.set(encoded)
+  return copy
+}
+
+const bytesToBase64Url = (bytes: Uint8Array): string => {
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+const base64UrlToBytes = (b64u: string): Uint8Array<ArrayBuffer> | null => {
+  try {
+    const pad = b64u.length % 4 === 0 ? '' : '='.repeat(4 - (b64u.length % 4))
+    const raw = atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + pad)
+    const bytes = new Uint8Array(new ArrayBuffer(raw.length))
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+const computePromptHash = async (systemPrompt: string, userMessage: string): Promise<string> => {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', toUtf8ArrayBuffer(`${systemPrompt.trim()}\n---\n${userMessage.trim()}`)),
+  )
+  let hex = ''
+  for (const b of digest) hex += b.toString(16).padStart(2, '0')
+  return hex.slice(0, 24)
+}
+
+const signResumeToken = async (claims: ResumeTokenClaims, secret: string): Promise<string> => {
+  const payloadB64u = bytesToBase64Url(toUtf8ArrayBuffer(JSON.stringify(claims)))
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toUtf8ArrayBuffer(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, toUtf8ArrayBuffer(payloadB64u)))
+  return `${payloadB64u}.${bytesToBase64Url(mac)}`
+}
+
+const verifyResumeToken = async (
+  token: string,
+  secret: string,
+  expected: { uid: string; promptHash: string; nowSec?: number },
+): Promise<ResumeTokenClaims | null> => {
+  if (!token || !secret) return null
+  const dot = token.indexOf('.')
+  if (dot <= 0 || dot >= token.length - 1 || token.indexOf('.', dot + 1) !== -1) return null
+  const payloadB64u = token.slice(0, dot)
+  const sigB64u = token.slice(dot + 1)
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toUtf8ArrayBuffer(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, toUtf8ArrayBuffer(payloadB64u)))
+  const expectedSig = bytesToBase64Url(mac)
+  if (!constantTimeEqual(sigB64u, expectedSig)) return null
+
+  const payloadBytes = base64UrlToBytes(payloadB64u)
+  if (!payloadBytes) return null
+  try {
+    const claims = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<ResumeTokenClaims>
+    const nowSec = expected.nowSec ?? Math.floor(Date.now() / 1000)
+    if (
+      claims.uid !== expected.uid ||
+      claims.promptHash !== expected.promptHash ||
+      typeof claims.hop !== 'number' ||
+      !Number.isInteger(claims.hop) ||
+      claims.hop < 1 ||
+      claims.hop > MAX_CONTINUE_HOPS ||
+      typeof claims.exp !== 'number' ||
+      claims.exp <= nowSec
+    ) {
+      return null
+    }
+    return {
+      uid: claims.uid,
+      exp: claims.exp,
+      hop: claims.hop,
+      promptHash: claims.promptHash,
+    }
+  } catch {
+    return null
+  }
 }
 
 const normalizeTurns = (turns: ChatTurn[]): ChatTurn[] => {
@@ -611,6 +718,8 @@ export default async (request: Request): Promise<Response> => {
       systemPrompt?: string
       history?: ChatTurn[]
       userMessage?: string
+      resumeToken?: string
+      partialAssistant?: string
     }
     const systemPrompt = (body.systemPrompt ?? '').trim()
     const userMessage = (body.userMessage ?? '').trim()
@@ -629,36 +738,82 @@ export default async (request: Request): Promise<Response> => {
     const cleanHistory = normalizeTurns(rawHistory)
     // 是否首问由服务器根据真实历史判断，不信任前端传来的 isFirstTurn
     const isFirstTurn = cleanHistory.length === 0
-    const contents = buildCarbonContents(cleanHistory, userMessage)
-    const totalInputChars =
+    const baseContents = buildCarbonContents(cleanHistory, userMessage)
+    const baseInputChars =
       systemPrompt.length +
-      contents.reduce((sum, c) => sum + c.parts.reduce((s, p) => s + p.text.length, 0), 0)
-    if (totalInputChars > MAX_TOTAL_INPUT_CHARS) {
+      baseContents.reduce((sum, c) => sum + c.parts.reduce((s, p) => s + p.text.length, 0), 0)
+    if (baseInputChars > MAX_TOTAL_INPUT_CHARS) {
       return json({ error: '单次上下文超出上限，请点击「重新选择模式开始」开启新对话（本次未扣点）' }, 400)
     }
     const lockedSystemInstruction = `${SERVER_SCOPE_TOP}\n\n<chart_context>\n${systemPrompt}\n</chart_context>\n\n${SERVER_SCOPE_BOTTOM}`
 
-    const consume = await callRpc<{ ok: boolean; grant_id?: string; remaining?: number }>(cfg, 'ziwei_consume_credit', {
-      p_user_id: user.id,
-      p_model: cfg.geminiModel,
-    })
-    if (!consume.ok || !consume.grant_id) {
-      return json({ error: '可用点数不足或已过 30 天有效期，请先充值或兑换点数' }, 402)
+    const promptHash = await computePromptHash(systemPrompt, userMessage)
+    const signingSecret = cfg.serverSecret || cfg.supabaseServiceKey
+    let currentHop = 0
+    let grantId: string | null = null
+    let remainingAfterConsume: number | undefined
+    let finalContents = baseContents
+
+    if (body.resumeToken) {
+      const claims = await verifyResumeToken(body.resumeToken, signingSecret, { uid: user.id, promptHash })
+      const partial = String(body.partialAssistant ?? '')
+      if (!claims || partial.length < 20 || partial.length > MAX_PARTIAL_ASSISTANT_CHARS) {
+        return json({ error: '续写凭证已过期或无效，请重新发起提问' }, 400)
+      }
+      currentHop = claims.hop
+      const tailAnchor = partial.slice(-24)
+      finalContents = [
+        ...baseContents,
+        { role: 'model', parts: [{ text: partial }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `【系统续写指令】请严格紧接在「${tailAnchor}」最后一个字之后无缝继续往下写完剩余未完内容；严禁重复前文任何字句，严禁加“好的/接着写”等开场白，直接输出后续正文：`,
+            },
+          ],
+        },
+      ]
+    } else {
+      const consume = await callRpc<{ ok: boolean; grant_id?: string; remaining?: number }>(cfg, 'ziwei_consume_credit', {
+        p_user_id: user.id,
+        p_model: cfg.geminiModel,
+      })
+      if (!consume.ok || !consume.grant_id) {
+        return json({ error: '可用点数不足或已过 30 天有效期，请先充值或兑换点数' }, 402)
+      }
+      grantId = consume.grant_id
+      remainingAfterConsume = consume.remaining ?? 0
     }
 
-    const grantId = consume.grant_id
-    const remainingAfterConsume = consume.remaining ?? 0
+    const nextResumeToken =
+      currentHop < MAX_CONTINUE_HOPS && signingSecret
+        ? await signResumeToken(
+            {
+              uid: user.id,
+              exp: Math.floor(Date.now() / 1000) + 240,
+              hop: currentHop + 1,
+              promptHash,
+            },
+            signingSecret,
+          )
+        : undefined
+
     const encoder = new TextEncoder()
     const sseLine = (event: string, payload: unknown) =>
       encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
 
     let emittedChars = 0
     let refunded = false
+    let sliceHandedOff = false
     let keepaliveTimer: number | undefined
     let firstCharTimer: number | undefined
+    let sliceTimer: number | undefined
+    let lastActivityAt = Date.now()
     const upstreamAbort = new AbortController()
 
     const refundCreditOnce = async (): Promise<boolean> => {
+      if (!grantId) return false
       if (refunded) return true
       refunded = true
       try {
@@ -684,22 +839,38 @@ export default async (request: Request): Promise<Response> => {
         }
 
         try {
-          controller.enqueue(sseLine('meta', { remainingBalance: remainingAfterConsume }))
+          controller.enqueue(
+            sseLine('meta', {
+              ...(typeof remainingAfterConsume === 'number' ? { remainingBalance: remainingAfterConsume } : {}),
+              ...(nextResumeToken ? { resumeToken: nextResumeToken } : {}),
+            }),
+          )
+          lastActivityAt = Date.now()
+
           keepaliveTimer = setInterval(() => {
+            if (Date.now() - lastActivityAt < 8000) return
             try {
               controller.enqueue(encoder.encode(': keepalive\n\n'))
+              lastActivityAt = Date.now()
             } catch {
               /* stream already closed */
             }
-          }, 4000) as unknown as number
+          }, 8000) as unknown as number
 
           firstCharTimer = setTimeout(() => {
             if (emittedChars === 0) upstreamAbort.abort('first_char_timeout')
           }, 45_000) as unknown as number
 
+          sliceTimer = setTimeout(() => {
+            if (emittedChars > 0 && nextResumeToken) {
+              sliceHandedOff = true
+              upstreamAbort.abort('slice_handoff')
+            }
+          }, STREAM_SLICE_MS) as unknown as number
+
           const geminiPayload = {
             systemInstruction: { parts: [{ text: lockedSystemInstruction }] },
-            contents,
+            contents: finalContents,
             generationConfig: {
               thinkingConfig: { thinkingLevel: 'low', includeThoughts: true },
               maxOutputTokens: isFirstTurn ? 12288 : 6144,
@@ -730,17 +901,25 @@ export default async (request: Request): Promise<Response> => {
           let buf = ''
 
           const handlePayloads = (payloads: string[]) => {
+            let sawThought = false
+            let batchText = ''
             for (const payload of payloads) {
               const { thought, text } = extractGeminiChunk(payload)
-              if (thought && !text) controller.enqueue(sseLine('thinking', {}))
-              if (text) {
-                if (emittedChars === 0 && firstCharTimer !== undefined) {
-                  clearTimeout(firstCharTimer)
-                  firstCharTimer = undefined
-                }
-                emittedChars += text.length
-                controller.enqueue(sseLine('delta', { text }))
+              if (thought && !text) sawThought = true
+              if (text) batchText += text
+            }
+            if (sawThought && !batchText && emittedChars === 0) {
+              controller.enqueue(sseLine('thinking', {}))
+              lastActivityAt = Date.now()
+            }
+            if (batchText) {
+              if (emittedChars === 0 && firstCharTimer !== undefined) {
+                clearTimeout(firstCharTimer)
+                firstCharTimer = undefined
               }
+              emittedChars += batchText.length
+              controller.enqueue(sseLine('delta', { text: batchText }))
+              lastActivityAt = Date.now()
             }
           }
 
@@ -750,19 +929,38 @@ export default async (request: Request): Promise<Response> => {
             buf += decoder.decode(value, { stream: true })
             const drained = drainSseDataPayloads(buf, false)
             buf = drained.rest
-            handlePayloads(drained.payloads)
+            if (drained.payloads.length > 0) handlePayloads(drained.payloads)
           }
           buf += decoder.decode()
           const flushed = drainSseDataPayloads(buf, true)
-          handlePayloads(flushed.payloads)
+          if (flushed.payloads.length > 0) handlePayloads(flushed.payloads)
 
-          if (emittedChars === 0) {
-            await refundAndFail('模型未生成有效内容，请稍后重试')
+          if (sliceHandedOff && nextResumeToken) {
+            controller.enqueue(sseLine('continue', { resumeToken: nextResumeToken }))
             return
           }
 
-          controller.enqueue(sseLine('done', { remainingBalance: remainingAfterConsume }))
+          if (emittedChars === 0) {
+            if (currentHop === 0) {
+              await refundAndFail('模型未生成有效内容，请稍后重试')
+            } else {
+              controller.enqueue(sseLine('done', {}))
+            }
+            return
+          }
+
+          controller.enqueue(
+            sseLine('done', typeof remainingAfterConsume === 'number' ? { remainingBalance: remainingAfterConsume } : {}),
+          )
         } catch (err) {
+          if (sliceHandedOff && nextResumeToken) {
+            try {
+              controller.enqueue(sseLine('continue', { resumeToken: nextResumeToken }))
+            } catch {
+              /* stream closed */
+            }
+            return
+          }
           if (upstreamAbort.signal.reason === 'client_cancel') return
           const msg =
             upstreamAbort.signal.reason === 'first_char_timeout'
@@ -770,7 +968,7 @@ export default async (request: Request): Promise<Response> => {
               : err instanceof Error
                 ? err.message
                 : '连接中断，请重试'
-          if (emittedChars === 0) {
+          if (emittedChars === 0 && currentHop === 0) {
             await refundAndFail(msg)
           } else {
             try {
@@ -782,6 +980,7 @@ export default async (request: Request): Promise<Response> => {
         } finally {
           if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer)
           if (firstCharTimer !== undefined) clearTimeout(firstCharTimer)
+          if (sliceTimer !== undefined) clearTimeout(sliceTimer)
           try {
             controller.close()
           } catch {
@@ -793,7 +992,8 @@ export default async (request: Request): Promise<Response> => {
         upstreamAbort.abort('client_cancel')
         if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer)
         if (firstCharTimer !== undefined) clearTimeout(firstCharTimer)
-        if (emittedChars === 0) {
+        if (sliceTimer !== undefined) clearTimeout(sliceTimer)
+        if (emittedChars === 0 && currentHop === 0 && !sliceHandedOff) {
           await refundCreditOnce()
         }
       },
@@ -804,6 +1004,7 @@ export default async (request: Request): Promise<Response> => {
       headers: {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
       },
     })
   }

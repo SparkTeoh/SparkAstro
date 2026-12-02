@@ -11,6 +11,8 @@ export const MAX_TOTAL_INPUT_CHARS = 49_000
 /** 滑动窗口保留最近 N 轮（即 2N 条）完整对话，更早对话压缩为摘要以锁定成本 */
 export const SLIDING_WINDOW_PAIRS = 4
 export const MAX_HISTORY_SUMMARY_CHARS = 800
+export const MAX_CONTINUE_HOPS = 3
+export const MAX_PARTIAL_ASSISTANT_CHARS = 24_000
 
 export type PackId = 'pack_10' | 'pack_20' | 'pack_50'
 
@@ -437,4 +439,122 @@ export const buildTwilioWhatsAppParams = (opts: {
     params.set('Body', `Your verification code is ${opts.otp}`)
   }
   return params
+}
+
+export interface ResumeTokenClaims {
+  uid: string
+  exp: number
+  hop: number
+  promptHash: string
+}
+
+const toUtf8ArrayBuffer = (text: string): Uint8Array<ArrayBuffer> => {
+  const encoded = new TextEncoder().encode(text)
+  const copy = new Uint8Array(new ArrayBuffer(encoded.length))
+  copy.set(encoded)
+  return copy
+}
+
+const bytesToBase64Url = (bytes: Uint8Array): string => {
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+const base64UrlToBytes = (b64u: string): Uint8Array<ArrayBuffer> | null => {
+  try {
+    const pad = b64u.length % 4 === 0 ? '' : '='.repeat(4 - (b64u.length % 4))
+    const raw = atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + pad)
+    const bytes = new Uint8Array(new ArrayBuffer(raw.length))
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+/** 计算当前命盘 + 提问的 24 位 SHA-256 指纹，把续写凭证绑定到本次会话上下文 */
+export const computePromptHash = async (systemPrompt: string, userMessage: string): Promise<string> => {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', toUtf8ArrayBuffer(`${systemPrompt.trim()}\n---\n${userMessage.trim()}`)),
+  )
+  let hex = ''
+  for (const b of digest) hex += b.toString(16).padStart(2, '0')
+  return hex.slice(0, 24)
+}
+
+/** 生成用于网关切片续写的无状态 HMAC-SHA256 凭证（不扣二次点数） */
+export const signResumeToken = async (claims: ResumeTokenClaims, secret: string): Promise<string> => {
+  const payloadB64u = bytesToBase64Url(toUtf8ArrayBuffer(JSON.stringify(claims)))
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toUtf8ArrayBuffer(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, toUtf8ArrayBuffer(payloadB64u)))
+  return `${payloadB64u}.${bytesToBase64Url(mac)}`
+}
+
+/** 校验续写凭证的 HMAC 签名、所属用户、上下文指纹、跳数上限与有效期 */
+export const verifyResumeToken = async (
+  token: string,
+  secret: string,
+  expected: { uid: string; promptHash: string; nowSec?: number },
+): Promise<ResumeTokenClaims | null> => {
+  if (!token || !secret) return null
+  const dot = token.indexOf('.')
+  if (dot <= 0 || dot >= token.length - 1 || token.indexOf('.', dot + 1) !== -1) return null
+  const payloadB64u = token.slice(0, dot)
+  const sigB64u = token.slice(dot + 1)
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toUtf8ArrayBuffer(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, toUtf8ArrayBuffer(payloadB64u)))
+  const expectedSig = bytesToBase64Url(mac)
+  if (!constantTimeEqual(sigB64u, expectedSig)) return null
+
+  const payloadBytes = base64UrlToBytes(payloadB64u)
+  if (!payloadBytes) return null
+  try {
+    const claims = JSON.parse(new TextDecoder().decode(payloadBytes)) as Partial<ResumeTokenClaims>
+    const nowSec = expected.nowSec ?? Math.floor(Date.now() / 1000)
+    if (
+      claims.uid !== expected.uid ||
+      claims.promptHash !== expected.promptHash ||
+      typeof claims.hop !== 'number' ||
+      !Number.isInteger(claims.hop) ||
+      claims.hop < 1 ||
+      claims.hop > MAX_CONTINUE_HOPS ||
+      typeof claims.exp !== 'number' ||
+      claims.exp <= nowSec
+    ) {
+      return null
+    }
+    return {
+      uid: claims.uid,
+      exp: claims.exp,
+      hop: claims.hop,
+      promptHash: claims.promptHash,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 续写首块重叠去重：若模型衔接处重复了上段末尾字句，自动剥离重叠前缀 */
+export const stripContinuationOverlap = (existingText: string, incomingChunk: string): string => {
+  const maxLen = Math.min(40, existingText.length, incomingChunk.length)
+  for (let len = maxLen; len >= 2; len--) {
+    if (existingText.endsWith(incomingChunk.slice(0, len))) {
+      return incomingChunk.slice(len)
+    }
+  }
+  return incomingChunk
 }

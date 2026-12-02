@@ -1,4 +1,10 @@
-import type { ChatTurn, PackId, WalletState } from '../core/aiChat'
+import {
+  MAX_CONTINUE_HOPS,
+  stripContinuationOverlap,
+  type ChatTurn,
+  type PackId,
+  type WalletState,
+} from '../core/aiChat'
 
 export interface AuthSession {
   accessToken: string
@@ -311,77 +317,146 @@ export const streamCarbonChat = async ({
   onError,
   signal,
 }: StreamChatParams): Promise<void> => {
-  try {
-    const res = await fetch('/api/ziwei/chat', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ systemPrompt, history, userMessage, isFirstTurn }),
-      signal,
-    })
+  let fullAssistantText = ''
+  let currentResumeToken: string | undefined
+  let latestResumeToken: string | undefined
+  let netRetries = 0
+  let needFirstChunkDedup = false
 
-    if (!res.ok || !res.body) {
-      const err = (await res.json().catch(() => ({}))) as { error?: string; refunded?: boolean }
-      onError(err.error || `请求失败 (${res.status})`, Boolean(err.refunded))
-      return
-    }
-
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buf = ''
+  for (let segment = 0; segment <= MAX_CONTINUE_HOPS + 2; segment++) {
+    const state: { action: 'done' | 'continue' | 'error' } = { action: 'done' }
     let finished = false
+    let latestBalance: number | undefined
 
-    const handleBlock = (block: string) => {
-      const trimmed = block.trim()
-      if (!trimmed || trimmed.startsWith(':')) return
-      let eventName = 'message'
-      const dataLines: string[] = []
-      for (const line of trimmed.split('\n')) {
-        if (line.startsWith('event:')) eventName = line.slice(6).trim()
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
-      }
-      if (!dataLines.length) return
-      const rawData = dataLines.join('\n')
-      try {
-        const parsed = JSON.parse(rawData) as {
-          text?: string
-          error?: string
-          refunded?: boolean
-          remainingBalance?: number
-        }
-        if (eventName === 'meta') onMeta?.({ remainingBalance: parsed.remainingBalance })
-        else if (eventName === 'thinking') onThinking?.()
-        else if (eventName === 'delta' && parsed.text) onDelta(parsed.text)
-        else if (eventName === 'error') {
-          finished = true
-          onError(parsed.error || 'AI 生成中断，已退回本次点数', Boolean(parsed.refunded))
-        } else if (eventName === 'done') {
-          finished = true
-          onDone?.({ remainingBalance: parsed.remainingBalance })
-        }
-      } catch {
-        /* ignore malformed SSE packet */
-      }
-    }
+    try {
+      const res = await fetch('/api/ziwei/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt,
+          history,
+          userMessage,
+          isFirstTurn,
+          ...(currentResumeToken
+            ? { resumeToken: currentResumeToken, partialAssistant: fullAssistantText }
+            : {}),
+        }),
+        signal,
+      })
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
-      let idx: number
-      while ((idx = buf.indexOf('\n\n')) !== -1) {
-        const block = buf.slice(0, idx)
-        buf = buf.slice(idx + 2)
-        handleBlock(block)
+      if (!res.ok || !res.body) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; refunded?: boolean }
+        onError(err.error || `请求失败 (${res.status})`, Boolean(err.refunded))
+        return
       }
-    }
-    buf = (buf + decoder.decode()).replace(/\r\n/g, '\n')
-    if (buf.trim()) handleBlock(buf)
-    if (!finished) onDone?.({})
-  } catch (err) {
-    if (signal?.aborted) {
-      onDone?.({})
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+
+      const handleBlock = (block: string) => {
+        const trimmed = block.trim()
+        if (!trimmed || trimmed.startsWith(':')) return
+        let eventName = 'message'
+        const dataLines: string[] = []
+        for (const line of trimmed.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        if (!dataLines.length) return
+        const rawData = dataLines.join('\n')
+        try {
+          const parsed = JSON.parse(rawData) as {
+            text?: string
+            error?: string
+            refunded?: boolean
+            remainingBalance?: number
+            resumeToken?: string
+          }
+          if (eventName === 'meta') {
+            if (typeof parsed.remainingBalance === 'number') {
+              latestBalance = parsed.remainingBalance
+              onMeta?.({ remainingBalance: parsed.remainingBalance })
+            }
+            if (parsed.resumeToken) latestResumeToken = parsed.resumeToken
+          } else if (eventName === 'thinking') {
+            if (fullAssistantText.length === 0) onThinking?.()
+          } else if (eventName === 'delta' && parsed.text) {
+            let chunk = parsed.text
+            if (needFirstChunkDedup) {
+              chunk = stripContinuationOverlap(fullAssistantText, chunk)
+              needFirstChunkDedup = false
+            }
+            if (chunk) {
+              fullAssistantText += chunk
+              onDelta(chunk)
+            }
+          } else if (eventName === 'continue' && parsed.resumeToken) {
+            latestResumeToken = parsed.resumeToken
+            currentResumeToken = parsed.resumeToken
+            needFirstChunkDedup = true
+            state.action = 'continue'
+            finished = true
+          } else if (eventName === 'error') {
+            state.action = 'error'
+            finished = true
+            onError(parsed.error || 'AI 生成中断，已退回本次点数', Boolean(parsed.refunded))
+          } else if (eventName === 'done') {
+            state.action = 'done'
+            finished = true
+            onDone?.({ remainingBalance: parsed.remainingBalance ?? latestBalance })
+          }
+        } catch {
+          /* ignore malformed SSE packet */
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+        let idx: number
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx)
+          buf = buf.slice(idx + 2)
+          handleBlock(block)
+        }
+      }
+      buf = (buf + decoder.decode()).replace(/\r\n/g, '\n')
+      if (buf.trim()) handleBlock(buf)
+    } catch (err) {
+      if (signal?.aborted) {
+        onDone?.({})
+        return
+      }
+      if (fullAssistantText.length >= 20 && latestResumeToken && netRetries < 2) {
+        netRetries++
+        await new Promise((r) => setTimeout(r, 700))
+        currentResumeToken = latestResumeToken
+        needFirstChunkDedup = true
+        continue
+      }
+      const rawMsg = err instanceof Error ? err.message : ''
+      const friendly =
+        !rawMsg || /network error|failed to fetch|load failed|aborted/i.test(rawMsg)
+          ? '网络连接中途断开，请点击重试'
+          : rawMsg
+      onError(friendly, false)
       return
     }
-    onError(err instanceof Error ? err.message : '网络连接中断，请重试', false)
+
+    if (state.action === 'continue') continue
+    if (state.action === 'error') return
+    if (!finished && fullAssistantText.length >= 20 && latestResumeToken && netRetries < 2) {
+      netRetries++
+      await new Promise((r) => setTimeout(r, 700))
+      currentResumeToken = latestResumeToken
+      needFirstChunkDedup = true
+      continue
+    }
+    if (!finished) onDone?.({ remainingBalance: latestBalance })
+    return
   }
+
+  onDone?.({})
 }
