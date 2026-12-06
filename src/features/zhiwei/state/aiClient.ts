@@ -5,6 +5,7 @@ import {
   type PackId,
   type WalletState,
 } from '../core/aiChat'
+import type { ConsultThread } from './chatHistory'
 
 export interface AuthSession {
   accessToken: string
@@ -459,4 +460,40 @@ export const streamCarbonChat = async ({
   }
 
   onDone?.({})
+}
+
+/** 拉取已登录账号在云端保存的问诊对话列表 */
+export const fetchCloudThreads = async (token: string): Promise<ConsultThread[]> => {
+  const res = await fetch('/api/ziwei/threads', {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(err.error || `云端记录读取失败 (${res.status})`)
+  }
+  const data = (await res.json().catch(() => ({}))) as { threads?: ConsultThread[] }
+  return Array.isArray(data.threads) ? data.threads : []
+}
+
+/** 将单条问诊对话加密上传同步到当前登录账号的云端存储 */
+export const pushCloudThread = async (token: string, thread: ConsultThread): Promise<void> => {
+  if (!thread.messages.some((m) => m.role === 'model' && m.text.trim().length > 0)) return
+  const res = await fetch('/api/ziwei/threads', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ thread }),
+  })
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(err.error || `云端同步失败 (${res.status})`)
+  }
+}
+
+/** 从云端删除指定问诊对话（或清空全部） */
+export const deleteCloudThread = async (token: string, threadId?: string): Promise<void> => {
+  const qs = threadId ? `?id=${encodeURIComponent(threadId)}` : '?all=1'
+  await fetch(`/api/ziwei/threads${qs}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  })
 }

@@ -1,8 +1,17 @@
+import { getStore } from '@netlify/blobs'
+
 declare const Deno: {
   env: {
     get(key: string): string | undefined
   }
 }
+
+const THREAD_ID_RE = /^[a-z0-9_-]{4,64}$/i
+const MAX_CLOUD_THREADS_PER_USER = 30
+const MAX_THREAD_BLOB_CHARS = 240_000
+
+const openChatThreadStore = () =>
+  getStore({ name: 'ziwei-chat-threads', region: 'ap-southeast-1', consistency: 'strong' })
 
 const MAX_QUESTION_CHARS = 500
 const MAX_SYSTEM_PROMPT_CHARS = 38_000
@@ -664,6 +673,85 @@ export default async (request: Request): Promise<Response> => {
 
   const user = await verifySupabaseUser(request, cfg.supabaseUrl, cfg.supabaseAnonKey)
   if (!user) return json({ error: '请先登录或重新验证登录状态' }, 401)
+
+  if (path === '/api/ziwei/threads') {
+    const userPrefix = `users/${user.id}/`
+    try {
+      const store = openChatThreadStore()
+
+      if (request.method === 'GET') {
+        const listed = await store.list({ prefix: userPrefix })
+        const items = await Promise.all(
+          listed.blobs.slice(0, MAX_CLOUD_THREADS_PER_USER).map((b) =>
+            store.get(b.key, { type: 'json', consistency: 'strong' }).catch(() => null),
+          ),
+        )
+        const threads = items
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
+        return json({ threads })
+      }
+
+      if (request.method === 'PUT') {
+        const rawBody = await request.text()
+        if (rawBody.length > MAX_THREAD_BLOB_CHARS) {
+          return json({ error: '单场对话记录体积超出云端上限' }, 413)
+        }
+        const parsed = (JSON.parse(rawBody) as { thread?: Record<string, unknown> })?.thread
+        const threadId = typeof parsed?.id === 'string' ? parsed.id.trim() : ''
+        if (!parsed || !THREAD_ID_RE.test(threadId) || !Array.isArray(parsed.messages)) {
+          return json({ error: '对话数据结构无效' }, 400)
+        }
+        const sanitized = {
+          ...parsed,
+          id: threadId,
+          messages: parsed.messages.slice(-60),
+          updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+        }
+        await store.setJSON(`${userPrefix}${threadId}.json`, sanitized, {
+          metadata: {
+            id: threadId,
+            updatedAt: sanitized.updatedAt,
+          },
+        })
+
+        // 自动清理超过 30 条的最早记录
+        const listed = await store.list({ prefix: userPrefix })
+        if (listed.blobs.length > MAX_CLOUD_THREADS_PER_USER) {
+          const withMeta = await Promise.all(
+            listed.blobs.map(async (b) => {
+              const m = await store.getMetadata(b.key).catch(() => null)
+              const ts = Number((m?.metadata as { updatedAt?: number } | undefined)?.updatedAt ?? 0)
+              return { key: b.key, ts }
+            }),
+          )
+          withMeta.sort((a, b) => b.ts - a.ts)
+          for (const extra of withMeta.slice(MAX_CLOUD_THREADS_PER_USER)) {
+            await store.delete(extra.key).catch(() => {})
+          }
+        }
+        return json({ ok: true })
+      }
+
+      if (request.method === 'DELETE') {
+        if (url.searchParams.get('all') === '1') {
+          const listed = await store.list({ prefix: userPrefix })
+          await Promise.all(listed.blobs.map((b) => store.delete(b.key).catch(() => {})))
+          return json({ ok: true })
+        }
+        const id = (url.searchParams.get('id') ?? '').trim()
+        if (!THREAD_ID_RE.test(id)) {
+          return json({ error: '无效的记录 ID' }, 400)
+        }
+        await store.delete(`${userPrefix}${id}.json`)
+        return json({ ok: true })
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'cloud_sync_failed'
+      console.error('[ziwei-threads] Blobs error:', msg)
+      return json({ error: `云端记录服务暂时繁忙：${msg}` }, 500)
+    }
+  }
 
   if (request.method === 'GET' && path === '/api/ziwei/wallet') {
     const wallet = await callRpc<{ balance: number; grants: unknown[] }>(cfg, 'ziwei_get_wallet', {

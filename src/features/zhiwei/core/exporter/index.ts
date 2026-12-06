@@ -1,6 +1,6 @@
 import { BRANCHES, STEMS, mod12, tenGod } from '../constants/base'
 import { PALACE_NAMES, PALACE_SHORT, PALACE_TWO } from '../constants/stars'
-import { addMinutes, fmtClock, fmtHM, resolveBirth, type ResolvedBirth } from '../calendar'
+import { addMinutes, fmtClock, fmtHM, resolveBirth, type BirthInput, type ResolvedBirth } from '../calendar'
 import { computeChart, starLabel, type Chart, type Palace, type Star } from '../ziwei'
 import {
   childLimitBranch, decades, flowStars, monthPalace, monthStem, mutagenHits, relativeNameIndex, yearInfo,
@@ -30,6 +30,19 @@ export type MaritalKey = 'single' | 'dating' | 'married' | 'divorced'
 export type KidsKey = 'hasKids' | 'noKids'
 /** 重点关注方向（多选，不选 = 全面综合分析） */
 export type FocusKey = 'wealth' | 'jobchange' | 'partner' | 'love' | 'health'
+
+/** 双人合参关系定位 */
+export type PartnerRelation = 'spouse' | 'business' | 'family'
+
+export const PARTNER_RELATIONS: { key: PartnerRelation; icon: string; label: string }[] = [
+  { key: 'spouse', icon: '💑', label: '夫妻 / 伴侣' },
+  { key: 'business', icon: '🤝', label: '生意合伙 / 搭档' },
+  { key: 'family', icon: '👨‍👩‍👧', label: '父母 / 子女 / 家人' },
+]
+
+export type PartnerAttachment =
+  | { kind: 'birth'; label: string; relation: PartnerRelation; input: BirthInput }
+  | { kind: 'pasted'; label: string; relation: PartnerRelation; rawTree: string }
 
 export interface Chip<K extends string> {
   key: K
@@ -176,6 +189,8 @@ export interface ExportOptions {
   pastEvents?: string
   /** natal：是否附带通用大师解盘导语（默认不附带） */
   withIntro?: boolean
+  /** 双人合参挂载的第二人命盘（可选：生辰直算或粘贴 C5VUC 盘面） */
+  partner?: PartnerAttachment | null
   /** 测试或外部指定当前公历年（默认当年） */
   nowYear?: number
 }
@@ -740,12 +755,109 @@ const buildRectify = (c: Ctx, opts: ExportOptions, nowYear: number) => {
   return L
 }
 
+const C5_PALACE_RE =
+  /(命 {2}[宫宮]|兄弟[宫宮]|夫妻[宫宮]|子女[宫宮]|财帛[宫宮]|財帛[宫宮]|疾厄[宫宮]|迁移[宫宮]|遷移[宫宮]|交友[宫宮]|官禄[宫宮]|官祿[宫宮]|田宅[宫宮]|福德[宫宮]|父母[宫宮])\[/g
+const C5_STRUCTURED_LINE_RE = /^[│├└【·1-5]|(命盘|命盤|四化|大限|流年|流月|宫\[|宮\[)/
+
+/** 识别并提取用户粘贴的本站 C5VUC 命盘纯树状块（自动截断过长尾段，拦截非命盘长文） */
+export const extractPureC5vucTree = (
+  raw: string,
+): { ok: true; tree: string; label: string } | { ok: false; error: string } => {
+  const normalized = raw.replace(/\r\n/g, '\n').trim()
+  if (!normalized || normalized.includes('```')) {
+    return { ok: false, error: '未检测到有效的 C5VUC 紫微命盘文本' }
+  }
+  const idxHans = normalized.indexOf('紫微斗数命盘数据')
+  const idxHant = normalized.indexOf('紫微斗數命盤數據')
+  const startIdx = idxHans !== -1 ? idxHans : idxHant
+  if (startIdx === -1) {
+    return { ok: false, error: '请粘贴从本站「提示词」复制的 C5VUC 紫微命盘数据' }
+  }
+
+  let sliced = normalized.slice(startIdx)
+  if (sliced.length > 14_500) {
+    const cut = sliced.slice(0, 14_500)
+    const lastNl = cut.lastIndexOf('\n')
+    sliced = lastNl > 1000 ? cut.slice(0, lastNl) : cut
+  }
+
+  const hasC5 =
+    sliced.includes('├安星参数 : C5VUC') || sliced.includes('├安星參數 : C5VUC')
+  if (!hasC5) {
+    return { ok: false, error: '缺少 C5VUC 安星参数标识，无法识别为本站命盘' }
+  }
+
+  const hits = new Set(Array.from(sliced.matchAll(C5_PALACE_RE), (m) => m[1]))
+  if (hits.size < 6) {
+    return { ok: false, error: '命盘十二宫信息不完整，请复制完整命盘' }
+  }
+
+  const lines = sliced.split('\n').map((l) => l.trim()).filter(Boolean)
+  if (!lines.length || lines.some((l) => l.length > 900)) {
+    return { ok: false, error: '命盘行格式异常，请重新从本站复制' }
+  }
+  const structuredCount = lines.filter((l) => C5_STRUCTURED_LINE_RE.test(l)).length
+  if (structuredCount / lines.length < 0.78) {
+    return { ok: false, error: '检测到过多非命盘杂文，请仅粘贴本站命盘数据' }
+  }
+
+  const genderMatch = /性别\s*:\s*(男|女)|性別\s*:\s*(男|女)/.exec(sliced)
+  const clockMatch = /(?:钟表时间|鐘錶時間)\s*:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/.exec(sliced)
+  const gender = genderMatch?.[1] || genderMatch?.[2] || ''
+  const clock = clockMatch?.[1] || ''
+  const labelParts = ['粘贴命盘', gender, clock].filter(Boolean)
+  return { ok: true, tree: sliced, label: labelParts.join(' · ') }
+}
+
+const buildPartnerSection = (partner: PartnerAttachment, refYear: number): string[] => {
+  const relMeta = PARTNER_RELATIONS.find((r) => r.key === partner.relation) ?? PARTNER_RELATIONS[0]
+  const guideLine =
+    partner.relation === 'spouse'
+      ? '· 合参重点：对比双方命宫与福德宫三观底色、夫妻宫星曜四化互参、当前大限与流年情绪及感情起伏同步性，给出具体相处与磨合建议。'
+      : partner.relation === 'business'
+        ? '· 合参重点：对比双方官禄宫、财帛宫与交友宫格局互补性（谁宜主外开拓、谁宜主内统筹）、合作权责边界及流年求财进退节奏。'
+        : '· 合参重点：对比双方命宫、父母宫与子女宫互动模式、性格温差、沟通方式与彼此赋能边界。'
+
+  const header: string[] = [
+    '',
+    `【双人合参｜乙方命盘：${partner.label}（关系定位：${relMeta.label}）】`,
+    '· 上方为甲方（主盘命主）星盘数据，下方为乙方（合参对象）星盘数据；请根据提问按需单论或双盘合参对比。',
+    guideLine,
+    '',
+  ]
+
+  if (partner.kind === 'pasted') {
+    return [...header, ...partner.rawTree.split('\n')]
+  }
+
+  const pBirth = resolveBirth(partner.input)
+  const pChart = computeChart({ ...pBirth.ziwei, gender: partner.input.gender, plate: 'heaven' })
+  const pBirthYear = pBirth.ziwei.lunarYear
+  const pc: Ctx = { birth: pBirth, chart: pChart, ds: decades(pChart, pBirthYear), birthYear: pBirthYear }
+  const yr = clampYear(pBirthYear, refYear)
+  const { yc } = yearCtx(pc, yr, '流')
+
+  return [
+    ...header,
+    ...natalTree(pc, { mode: 'natal', lang: 'zh-Hans', note: partner.label }, true),
+    '',
+    `【乙方 ${yr} 年运限锚点】`,
+    `├所属运限 : ${periodLabel(yc.period)}`,
+    ...(yc.period.decade
+      ? [`├大限四化 : ${mutagenInline(pc, yc.period.decade.stem, [{ prefix: '大', base: yc.period.decade.branch }])}`]
+      : []),
+    `├流年锚点 : ${yearHead(pc, yr)}`,
+    `└流年四化 : ${mutagenInline(pc, yc.yStem, yc.frames)}`,
+  ]
+}
+
 export const buildPrompt = (birth: ResolvedBirth, chart: Chart, opts: ExportOptions): string => {
   const birthYear = birth.ziwei.lunarYear
   const c: Ctx = { birth, chart, ds: decades(chart, birthYear), birthYear }
   const nowYear = opts.nowYear ?? new Date().getFullYear()
+  const effectiveMode: ExportMode = opts.partner && opts.mode === 'rectify' ? 'life' : opts.mode
   let L: string[]
-  switch (opts.mode) {
+  switch (effectiveMode) {
     case 'career':
       L = buildCareer(c, opts, nowYear)
       break
@@ -760,6 +872,10 @@ export const buildPrompt = (birth: ResolvedBirth, chart: Chart, opts: ExportOpti
       break
     default:
       L = [...(opts.withIntro ? [PROMPT_INTRO, '', PROMPT_PRINCIPLES, ''] : []), ...natalTree(c, opts, false)]
+  }
+  if (opts.partner) {
+    const refYr = effectiveMode === 'annual' ? (opts.targetYear ?? nowYear) : effectiveMode === 'career' ? (opts.startYear ?? nowYear) : nowYear
+    L.push(...buildPartnerSection(opts.partner, refYr))
   }
   return toLang(L.join('\n'), opts.lang)
 }

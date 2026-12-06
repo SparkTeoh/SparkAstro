@@ -558,3 +558,49 @@ export const stripContinuationOverlap = (existingText: string, incomingChunk: st
   }
   return incomingChunk
 }
+
+/** 将 AI 回复的 Markdown 转为清爽易读的纯文本排版（适合一键复制发到 WhatsApp / 微信 / 备忘录） */
+export const markdownToCleanText = (md: string): string => {
+  const lines = md.replace(/\r\n/g, '\n').split('\n')
+  const out: string[] = []
+
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (/^\|[\s:-]+(?:\|[\s:-]+)*\|?$/.test(trimmed)) continue
+
+    if (/^\|.*\|$/.test(trimmed)) {
+      const cells = trimmed
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim().replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'))
+      out.push(cells.join(' ｜ '))
+      continue
+    }
+
+    const hMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed)
+    if (hMatch) {
+      const title = hMatch[2]
+        .trim()
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+      const wrapped = title.startsWith('【') && title.endsWith('】') ? title : `【${title}】`
+      if (out.length > 0 && out[out.length - 1] !== '') out.push('')
+      out.push(wrapped)
+      continue
+    }
+
+    let clean = raw
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    clean = clean.replace(/^(\s*)[-*]\s+/, '$1• ')
+    clean = clean.replace(/^>\s?/, '▎')
+    out.push(clean.trimEnd())
+  }
+
+  return out
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}

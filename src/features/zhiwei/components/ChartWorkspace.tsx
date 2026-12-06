@@ -300,6 +300,8 @@ export default function ChartWorkspace({
           birth={birth}
           chart={chart}
           overlap={overlap}
+          cases={cases}
+          onUpdateCases={onUpdateCases}
           initialScene={showAiChat}
           justPaid={justPaid}
           onOpenCopyModal={() => {

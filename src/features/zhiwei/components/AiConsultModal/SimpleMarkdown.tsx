@@ -87,16 +87,18 @@ export function SimpleMarkdown({ content }: { content: string }) {
       continue
     }
 
-    // 标题
-    const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed)
+    // 标题（支持 # 至 ######，防止四级标题原样露出 ####）
+    const hMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed)
     if (hMatch) {
       const level = hMatch[1].length
       const cls =
         level === 1
-          ? 'mt-2.5 mb-1 text-[15px] font-bold text-[#003054]'
+          ? 'mt-3 mb-1 text-[15.5px] font-bold text-[#003054]'
           : level === 2
-            ? 'mt-2.5 mb-1 text-[14px] font-bold text-[#003054]'
-            : 'mt-2 mb-0.5 text-[13.5px] font-bold text-[#A85600]'
+            ? 'mt-2.5 mb-1 text-[14.5px] font-bold text-[#003054]'
+            : level === 3
+              ? 'mt-2 mb-0.5 text-[13.5px] font-bold text-[#A85600]'
+              : 'mt-2 mb-0.5 text-[13px] font-bold text-[#003054]'
       blocks.push(
         <div key={blocks.length} className={cls}>
           {renderInline(hMatch[2])}
@@ -152,7 +154,7 @@ export function SimpleMarkdown({ content }: { content: string }) {
       i < lines.length &&
       lines[i].trim() !== '' &&
       !isTableRow(lines[i].trim()) &&
-      !/^#{1,3}\s+/.test(lines[i].trim()) &&
+      !/^#{1,6}\s+/.test(lines[i].trim()) &&
       !lines[i].trim().startsWith('> ') &&
       !/^(?:[-*·•]\s+|\d+[.、]\s+)/.test(lines[i].trim())
     ) {
