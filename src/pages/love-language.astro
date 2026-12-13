@@ -1,0 +1,11 @@
+---
+import MainLayout from "../layouts/MainLayout.astro";
+import LoveLanguageQuiz from "../features/love-language/LoveLanguageQuiz";
+---
+
+<MainLayout
+  title="爱的语言测试：找出你最需要的那一种 - Spark Liang"
+  description="中文版五种爱的语言测试。快速版 15 题约 2 分钟，详细版 40 题约 7 分钟：肯定的言语、精心的时刻、接受礼物、服务的行动、身体的接触，看看哪一种最能让你感觉被爱。"
+>
+  <LoveLanguageQuiz client:load />
+</MainLayout>

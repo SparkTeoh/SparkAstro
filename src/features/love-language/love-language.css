@@ -1,0 +1,579 @@
+/*
+ * 爱的语言测试（/love-language）专用样式。
+ * 版面沿用 site.css 的 sp-* 组件和 token，这里只补测验独有的部分，统一用 ll- 前缀。
+ */
+
+.ll-root .sp-button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+/* ---------- 共用小零件 ---------- */
+.ll-chip {
+  display: inline-grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 3rem;
+  height: 3rem;
+  border: var(--sp-border);
+  border-radius: 50%;
+}
+
+.ll-chip--lg { width: 4.5rem; height: 4.5rem; }
+.ll-chip--sm { width: 2rem; height: 2rem; }
+
+.ll-note {
+  margin: 0;
+  max-width: 46rem;
+  color: var(--sp-soft);
+  font-size: 0.85rem;
+  line-height: 1.75;
+}
+
+.ll-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 0;
+  background: none;
+  padding: 0.5rem 0;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-display);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.3em;
+  cursor: pointer;
+}
+
+.ll-link:hover { text-decoration-color: var(--sp-accent); text-decoration-thickness: 2px; }
+.ll-link:disabled { opacity: 0.35; cursor: default; text-decoration: none; }
+
+/* 标题按词组换行，不让「哪一 / 种」这种断法出现 */
+.ll-nobreak { display: inline-block; }
+
+.ll-tight { gap: 0.35rem; }
+.ll-wide { max-width: 52rem; }
+
+/* ---------- 首页 ---------- */
+.ll-mode__title { font-size: clamp(1.6rem, 3vw, 2.1rem); }
+.ll-mode__cta { justify-self: start; margin-top: 0.5rem; }
+
+.ll-langs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ll-lang .sp-h3 { font-size: 1.15rem; }
+
+/* ---------- 作答 ---------- */
+.ll-quiz {
+  display: grid;
+  align-content: start;
+  gap: 1rem;
+  max-width: 54rem;
+  min-height: 72vh;
+  padding-block: clamp(2rem, 5vw, 4rem);
+}
+
+.ll-quiz__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.ll-quiz__count {
+  flex-shrink: 0;
+  font-family: var(--sp-font-mono);
+  font-size: 0.85rem;
+  font-weight: 800;
+}
+
+.ll-progress {
+  height: 0.75rem;
+  overflow: hidden;
+  border: var(--sp-border);
+  border-radius: 999px;
+  background: var(--sp-page);
+}
+
+.ll-progress span {
+  display: block;
+  height: 100%;
+  background: var(--sp-accent);
+  transition: width 260ms ease;
+}
+
+.ll-quiz__prompt {
+  max-width: none;
+  margin-block: clamp(1rem, 3vw, 2rem) 0.5rem;
+  font-size: clamp(1.6rem, 3.8vw, 2.6rem);
+}
+
+.ll-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.ll-option {
+  display: grid;
+  align-content: start;
+  gap: 0.9rem;
+  min-height: 11rem;
+  border: var(--sp-border);
+  border-radius: var(--sp-radius);
+  background: var(--sp-page);
+  box-shadow: var(--sp-shadow-sm);
+  padding: 1.25rem;
+  color: var(--sp-ink);
+  font: inherit;
+  font-size: clamp(1.05rem, 1.6vw, 1.25rem);
+  font-weight: 500;
+  line-height: 1.6;
+  text-align: left;
+  cursor: pointer;
+  transition: background 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 触屏上不用 hover，免得点完之后高亮黏在下一题上 */
+@media (hover: hover) {
+  .ll-option:hover {
+    box-shadow: var(--sp-shadow);
+    transform: translate(-2px, -2px);
+  }
+}
+
+.ll-option:focus-visible {
+  outline: 3px solid var(--sp-accent);
+  outline-offset: 3px;
+}
+
+.ll-option:active {
+  box-shadow: none;
+  transform: translate(3px, 3px);
+}
+
+.ll-option.is-picked {
+  background: var(--sp-accent);
+  color: var(--sp-on-accent);
+}
+
+.ll-option__key {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border: var(--sp-border);
+  border-radius: 0.5rem;
+  background: var(--sp-alt);
+  font-family: var(--sp-font-mono);
+  font-size: 0.85rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.ll-option.is-picked .ll-option__key {
+  background: var(--sp-ink);
+  color: var(--sp-page);
+}
+
+.ll-option__text { animation: ll-in 240ms ease both; }
+
+.ll-quiz__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.ll-quiz__hint {
+  color: var(--sp-soft);
+  font-family: var(--sp-font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+@media (hover: none) {
+  .ll-quiz__hint { display: none; }
+}
+
+.ll-inter {
+  margin-top: clamp(1rem, 3vw, 2rem);
+  animation: ll-in 280ms ease both;
+}
+
+.ll-inter__title { font-size: clamp(1.7rem, 3.8vw, 2.7rem); }
+
+/* ---------- 结果卡 ---------- */
+.ll-result {
+  display: grid;
+  gap: 1.5rem;
+  padding-block: clamp(2rem, 5vw, 4rem);
+}
+
+.ll-result__actions { margin-top: 0; }
+
+.ll-report {
+  gap: clamp(1.5rem, 4vw, 2.5rem);
+  padding: clamp(1.25rem, 4vw, 3rem);
+}
+
+.ll-report__head {
+  display: grid;
+  justify-items: center;
+  gap: 0.75rem;
+  text-align: center;
+}
+
+.ll-report__logo {
+  width: auto;
+  height: 2.75rem;
+}
+
+.ll-report__title {
+  max-width: none;
+  outline: none;
+}
+
+.ll-report__chart {
+  display: grid;
+  grid-template-columns: minmax(13rem, 21rem) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(1.5rem, 6vw, 4.5rem);
+}
+
+.ll-report__verdict {
+  margin: 0;
+  border-top: 1px solid var(--sp-line);
+  padding-top: clamp(1.25rem, 3vw, 2rem);
+  max-width: 48rem;
+  color: var(--sp-ink);
+  font-size: clamp(1.05rem, 1.7vw, 1.25rem);
+  font-weight: 700;
+  line-height: 1.7;
+}
+
+.ll-report__foot {
+  margin: 0;
+  max-width: 48rem;
+  color: var(--sp-soft);
+  font-size: 0.82rem;
+  line-height: 1.7;
+}
+
+/* 圆环 */
+.ll-ring {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.ll-ring path { transition: opacity 160ms ease; }
+
+.ll-ring__seg {
+  stroke-dasharray: 1;
+  animation: ll-draw 720ms cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+
+.ll-ring__disc,
+.ll-ring__icon {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ll-pop 420ms cubic-bezier(0.34, 1.4, 0.64, 1) both;
+}
+
+.ll-ring__icon { animation-delay: 140ms; }
+
+/* 横条：名字 + 数字在上，横条在下。数字用文字色，颜色只由横条和圆点带。 */
+.ll-bars {
+  display: grid;
+  gap: 1.15rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ll-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.45rem 1rem;
+  transition: opacity 160ms ease;
+}
+
+.ll-bar.is-dim { opacity: 0.35; }
+
+.ll-bar__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--sp-ink);
+  font-weight: 700;
+}
+
+.ll-dot {
+  flex-shrink: 0;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: var(--c);
+}
+
+.ll-bar__pct {
+  color: var(--sp-ink);
+  font-family: var(--sp-font-display);
+  font-size: 1.2rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.ll-bar__track {
+  grid-column: 1 / -1;
+  height: 0.875rem;
+  overflow: hidden;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c) 14%, #fff);
+}
+
+.ll-bar__fill {
+  display: block;
+  width: var(--v);
+  height: 100%;
+  border-radius: 0 4px 4px 0;
+  background: var(--c);
+  transform-origin: left center;
+  animation: ll-grow 700ms cubic-bezier(0.65, 0, 0.35, 1) both;
+  animation-delay: calc(200ms + var(--i) * 90ms);
+}
+
+.ll-bars--compact { gap: 0.75rem; }
+.ll-bars--compact .ll-bar { gap: 0.3rem 1rem; }
+.ll-bars--compact .ll-bar__name { font-size: 0.92rem; }
+.ll-bars--compact .ll-bar__pct { font-size: 1rem; }
+.ll-bars--compact .ll-bar__track { height: 0.5rem; }
+
+/* ---------- 解读 ---------- */
+.ll-detail__head {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.ll-detail__title {
+  max-width: none;
+  font-size: clamp(1.8rem, 4vw, 2.8rem);
+}
+
+.ll-tagline {
+  margin: 0;
+  color: var(--sp-ink);
+  font-weight: 700;
+}
+
+.ll-cols {
+  display: grid;
+  gap: 1.5rem;
+  border-top: 1px solid var(--sp-line);
+  padding-top: 1.5rem;
+}
+
+.ll-cols--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.ll-cols .sp-h3 { font-size: 1.1rem; }
+
+.ll-quote {
+  display: grid;
+  justify-items: start;
+  border-left: 6px solid var(--sp-accent);
+  border-radius: 0.5rem;
+  background: var(--sp-alt);
+  padding: 1rem 1.25rem 0.5rem;
+}
+
+.ll-quote p {
+  margin: 0.3rem 0 0.2rem;
+  color: var(--sp-ink);
+  font-size: clamp(1.05rem, 1.7vw, 1.2rem);
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.ll-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(1.5rem, 5vw, 3.5rem);
+  border-block: 1px solid var(--sp-line);
+  padding-block: 1.5rem;
+}
+
+.ll-compare__title {
+  margin: 0 0 0.4rem;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-display);
+  font-size: 1rem;
+  font-weight: 800;
+}
+
+.ll-lenses {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0;
+}
+
+.ll-lens {
+  display: grid;
+  gap: 0.6rem;
+  border: var(--sp-border);
+  border-radius: 0.75rem;
+  padding: 1rem;
+}
+
+.ll-lens dt {
+  color: var(--sp-soft);
+  font-size: 0.9rem;
+}
+
+.ll-lens dd {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-display);
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+.ll-steps {
+  display: grid;
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  max-width: 52rem;
+  list-style: none;
+  counter-reset: ll-step;
+}
+
+.ll-steps li {
+  position: relative;
+  padding-left: 3rem;
+  color: var(--sp-soft);
+  line-height: 1.75;
+  counter-increment: ll-step;
+}
+
+.ll-steps li::before {
+  content: counter(ll-step);
+  position: absolute;
+  top: 0.1rem;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border: var(--sp-border);
+  border-radius: 0.5rem;
+  background: var(--sp-accent);
+  color: var(--sp-on-accent);
+  font-family: var(--sp-font-mono);
+  font-size: 0.85rem;
+  font-weight: 800;
+}
+
+.ll-steps strong {
+  display: block;
+  color: var(--sp-ink);
+}
+
+.ll-upsell { margin-block: 0; }
+.ll-upsell__title { font-size: clamp(1.5rem, 3vw, 2.2rem); }
+
+/* ---------- 保存图片 ---------- */
+.ll-offscreen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+.ll-dialog {
+  width: min(92vw, 26rem);
+  max-height: 92vh;
+  border: var(--sp-border);
+  border-radius: var(--sp-radius);
+  background: var(--sp-page);
+  box-shadow: var(--sp-shadow);
+  padding: 1rem;
+  color: var(--sp-ink);
+}
+
+.ll-dialog[open] {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.ll-dialog::backdrop { background: rgba(0, 48, 84, 0.6); }
+
+.ll-dialog img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--sp-line);
+  border-radius: 0.5rem;
+}
+
+.ll-dialog .sp-actions { margin-top: 0; }
+
+/* ---------- 动画 ---------- */
+@keyframes ll-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 圆头线段在长度为 0 时仍会画出一个点，所以起点同时把透明度压到 0 */
+@keyframes ll-draw {
+  0% { stroke-dashoffset: 1; stroke-opacity: 0; }
+  1% { stroke-opacity: 1; }
+  100% { stroke-dashoffset: 0; stroke-opacity: 1; }
+}
+
+@keyframes ll-pop {
+  from { opacity: 0; transform: scale(0.82); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes ll-grow {
+  from { transform: scaleX(0); }
+  to { transform: none; }
+}
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 980px) {
+  .ll-langs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ll-cols--3 { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 720px) {
+  .ll-langs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ll-options,
+  .ll-report__chart,
+  .ll-compare,
+  .ll-lenses { grid-template-columns: 1fr; }
+  .ll-option { min-height: 0; grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+  .ll-report__chart .ll-ring { max-width: 15rem; margin-inline: auto; }
+  .ll-quiz { min-height: 0; }
+  .ll-result__actions .sp-button { flex: 1 1 calc(50% - 0.75rem); }
+}
