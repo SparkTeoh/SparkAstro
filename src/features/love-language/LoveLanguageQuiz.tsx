@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Copy, Download, RotateCcw, Share2, X } from "lucide-react";
-import { LANGS, LANG_META, MODES, PART_META, type Lang, type Mode, type Part } from "./data";
+import { LANGS, LANG_LEARN, LANG_META, MODES, PART_META, type Lang, type Mode, type Part } from "./data";
 import { profile, shapeOf, type Answer, type Profile } from "./scoring";
 import { Bars, ICONS, Poster, Ring, posterToPng } from "./ResultChart";
 import "./love-language.css";
@@ -168,16 +168,46 @@ function Landing({ onStart }: { onStart: (mode: Mode) => void }) {
             </button>
           </article>
         </div>
+        <p className="ll-lead">
+          作答时，想着你的另一半。单身的话，想着你最亲近、最在乎的那个人。
+          <a className="sp-text-link" href="#ll-learn">
+            想先了解五种爱的语言？往下看 ↓
+          </a>
+        </p>
       </section>
 
-      <section className="sp-wrap sp-section" aria-labelledby="ll-five">
+      {/* ---------- 教学区：认识五种爱的语言 ---------- */}
+      <section className="sp-wrap sp-section" id="ll-learn" aria-labelledby="ll-why">
+        <div className="ll-why">
+          <div className="sp-stack">
+            <p className="sp-eyebrow">认识爱的语言</p>
+            <h2 className="sp-h2" id="ll-why">
+              为什么你很用心，对方却<em>感觉不到</em>
+            </h2>
+          </div>
+          <div className="ll-why__body">
+            <p className="sp-copy">
+              「爱的语言」是婚姻辅导专家 Gary Chapman 提出来的讲法。他辅导夫妻几十年，发现同一件事一直重复：两个人都很努力在爱对方，却都觉得自己没有被爱。问题通常不是爱得不够，而是表达的方式对方接收不到。
+            </p>
+            <p className="sp-copy">
+              他把人表达爱、感受爱的方式归成五种。每个人都有一种最听得懂的，叫「主要语言」。对方用这种方式爱你，你很快就感觉到；用别的方式，就算做了很多，你也可能没什么感觉。
+            </p>
+            <p className="sp-copy">
+              最常见的情况是：我们会用自己想被爱的方式去爱人。喜欢收礼物的人一直送礼物，看重行动的人静静做很多事。如果对方的语言刚好不一样，这些心意就一直送不到。
+            </p>
+            <p className="ll-pull">爱不是看你给了多少，是看对方收到多少。</p>
+          </div>
+        </div>
+      </section>
+
+      <section className="sp-wrap sp-section sp-section--alt" aria-labelledby="ll-five">
         <div className="sp-stack">
           <p className="sp-eyebrow">五种语言</p>
           <h2 className="sp-h2" id="ll-five">
             爱有<em>五种说法</em>
           </h2>
           <p className="sp-copy">
-            婚姻辅导专家 Gary Chapman 在《爱的五种语言》里讲：每个人都有自己最听得懂的一种。两个人的语言不一样，就像一个讲华语、一个讲马来文，都很用心，却互相听不懂。
+            两个人的语言不一样，就像一个讲华语、一个讲马来文，都很用心，却互相听不懂。先认识这五种，点任何一种可以直接看详细解释。
           </p>
         </div>
         <ul className="ll-langs">
@@ -185,18 +215,131 @@ function Landing({ onStart }: { onStart: (mode: Mode) => void }) {
             const meta = LANG_META[k];
             const Icon = ICONS[k];
             return (
-              <li key={k} className="sp-card sp-card--pad ll-lang">
+              <li key={k} className="sp-card sp-card--pad sp-card--link ll-lang">
                 <span className="ll-chip" style={{ background: meta.color, color: meta.onColor }}>
                   <Icon size={26} strokeWidth={1.8} aria-hidden="true" />
                 </span>
-                <h3 className="sp-h3">{meta.name}</h3>
+                <h3 className="sp-h3">
+                  <a className="sp-card__stretch" href={`#ll-lang-${k}`}>
+                    {meta.name}
+                  </a>
+                </h3>
                 <p className="sp-body">{meta.oneLine}</p>
               </li>
             );
           })}
         </ul>
+
+        {LANGS.map((k, i) => {
+          const meta = LANG_META[k];
+          const learn = LANG_LEARN[k];
+          const Icon = ICONS[k];
+          return (
+            <article key={k} className="sp-card sp-card--pad-lg ll-teach" id={`ll-lang-${k}`} aria-labelledby={`ll-lang-${k}-title`}>
+              <div className="ll-detail__head">
+                <span className="ll-chip ll-chip--lg" style={{ background: meta.color, color: meta.onColor }}>
+                  <Icon size={34} strokeWidth={1.7} aria-hidden="true" />
+                </span>
+                <div className="sp-stack ll-tight">
+                  <span className="sp-meta">
+                    0{i + 1} / 0{LANGS.length}
+                  </span>
+                  <h3 className="sp-h2 ll-detail__title" id={`ll-lang-${k}-title`}>
+                    {meta.name}
+                  </h3>
+                  <p className="ll-tagline">{meta.tagline}</p>
+                </div>
+              </div>
+              <p className="sp-copy ll-wide">{learn.core}</p>
+              <div className="ll-cols ll-cols--3">
+                <div className="sp-stack ll-tight">
+                  <h4 className="sp-h3">日常的样子</h4>
+                  <ul className="sp-check">
+                    {learn.looks.map((t) => (
+                      <li key={t}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="sp-stack ll-tight">
+                  <h4 className="sp-h3">最容易伤到这种人</h4>
+                  <ul className="sp-check">
+                    {meta.hurts.map((t) => (
+                      <li key={t}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="sp-stack ll-tight">
+                  <h4 className="sp-h3">怎么讲这种语言</h4>
+                  <ul className="sp-check">
+                    {learn.speak.map((t) => (
+                      <li key={t}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <p className="ll-myth">{learn.myth}</p>
+            </article>
+          );
+        })}
+      </section>
+
+      <section className="sp-wrap sp-section" aria-labelledby="ll-points">
+        <div className="sp-stack">
+          <p className="sp-eyebrow">记住这四点</p>
+          <h2 className="sp-h2" id="ll-points">
+            用得上的<em>四个重点</em>
+          </h2>
+        </div>
+        <div className="sp-grid sp-grid--2">
+          {[
+            ["每个人都有主要语言和次要语言", "五种你都需要，只是其中一两种最快让你感觉被爱。"],
+            ["我们习惯用自己的语言去爱人", "所以「我对你那么好，你怎么没感觉」这句话才会那么常听到。"],
+            ["对方的语言是可以学的", "它不是天生的性格，是一种选择和练习。一开始会不自然，就像学一种新语言，讲多了就顺。"],
+            ["不只用在另一半身上", "孩子、父母、朋友、同事和团队，每个人感觉被重视的方式都不一样。带团队的人尤其用得上。"],
+          ].map(([title, body], i) => (
+            <article key={title} className="sp-card sp-card--pad">
+              <span className="sp-meta">0{i + 1}</span>
+              <h3 className="sp-h3">{title}</h3>
+              <p className="sp-body">{body}</p>
+            </article>
+          ))}
+        </div>
+
+        <article className="sp-card sp-card--pad-lg sp-card--heavy" aria-labelledby="ll-clues">
+          <p className="sp-eyebrow">怎么找出自己的语言</p>
+          <h2 className="sp-h2 ll-detail__title" id="ll-clues">
+            三个线索，帮你<em>找出来</em>
+          </h2>
+          <ol className="ll-steps">
+            <li>
+              <strong>你最常要求什么、埋怨什么？</strong>
+              如果你常讲「你都没有时间陪我」，答案多半是精心的时刻。
+            </li>
+            <li>
+              <strong>什么最伤你？</strong>
+              同一件事，有人无所谓，有人会难受很久。最痛的地方，通常就是最在乎的地方。
+            </li>
+            <li>
+              <strong>你自己怎么对人好？</strong>
+              你最自然的付出方式，常常就是你想收到的方式。
+            </li>
+          </ol>
+          <p className="sp-body">详细版测试就是照这三个角度来问的。</p>
+          <div className="sp-actions">
+            <button type="button" className="sp-button sp-button--primary" onClick={() => onStart("quick")}>
+              开始快速版 <ArrowRight size={18} aria-hidden="true" />
+            </button>
+            <button type="button" className="sp-button sp-button--ink" onClick={() => onStart("deep")}>
+              开始详细版 <ArrowRight size={18} aria-hidden="true" />
+            </button>
+          </div>
+        </article>
+
         <p className="ll-note">
-          五种语言的概念来自 Gary Chapman 博士的书。这份测试的题目和解读是 Spark Liang 团队自己写的，不是官方测验，和原作者、出版社都没有关系。结果只是让你更了解自己、方便和对方沟通，不是心理诊断。
+          一个提醒：爱的语言是很好用的沟通工具，但不是科学定律。研究对「每个人只有一种主要语言」的支持并不一致，人也会随人生阶段改变。把结果当成和对方聊天的起点，不要拿来给人贴标签。
+        </p>
+        <p className="ll-note">
+          五种语言的概念来自 Gary Chapman 博士的书《爱的五种语言》。这一页的题目和解释是 Spark Liang 团队自己写的，不是官方测验，和原作者、出版社都没有关系。结果只是让你更了解自己、方便和对方沟通，不是心理诊断。
         </p>
       </section>
     </>
