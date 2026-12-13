@@ -46,6 +46,9 @@ const stacks = defineCollection({
       since: z.string().optional(),          // 用了多久，例如 2 年
       link: z.string().url().optional(),     // 购买或官网链接
       affiliate: z.boolean().default(false), // 链接是否带佣金
+      // 可选：单品卡片上的研究来源链接，不填就不显示
+      sourceLabel: z.string().optional(),
+      sourceUrl: z.string().url().optional(),
     });
 
     const layer = z.object({
