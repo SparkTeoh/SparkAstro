@@ -70,6 +70,11 @@ const whyParts = splitLabeled(item.why);
         </a>
       )}
       {item.link && item.affiliate && <span class="sp-meta" title="通过这个链接购买，我会获得佣金，你的价格不变">佣金链接</span>}
+      {item.sourceUrl && (
+        <a class="sp-text-link" href={item.sourceUrl} target="_blank" rel="noopener noreferrer">
+          {item.sourceLabel ?? item.sourceUrl} ↗
+        </a>
+      )}
       <ShareButtons path={`/stack/${stackSlug}#${item.id}`} title={`${stackTitle}：${item.name}`} />
     </div>
   </div>
